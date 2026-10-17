@@ -194,7 +194,8 @@
       "selectConversation": "Select a conversation",
       "selectConversationHint": "Choose a conversation from the left to start messaging",
       "today": "Today",
-      "yesterday": "Yesterday"
+      "yesterday": "Yesterday",
+      "assigneeNoLongerMember": "That teammate is no longer a member of this account"
     },
     "sessionTimer": {
       "expired": "Expired",
