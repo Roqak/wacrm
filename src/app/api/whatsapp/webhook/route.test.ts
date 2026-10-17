@@ -7,6 +7,7 @@ const h = vi.hoisted(() => ({
   dispatchInboundToAiReply: vi.fn(),
   dispatchWebhookEvent: vi.fn(),
   resolveFlowSubmission: vi.fn(),
+  applyMessageStatus: vi.fn(async () => [] as { conversation_id: string }[]),
   recordFlowSubmission: vi.fn(),
   state: {
     // Result the message upsert's .select() resolves to. A genuine insert
@@ -237,6 +238,18 @@ vi.mock('@/lib/ai/auto-reply', () => ({
 vi.mock('@/lib/webhooks/deliver', () => ({
   dispatchWebhookEvent: h.dispatchWebhookEvent,
 }))
+// first_inbound_message is an atomic claim on conversations.first_inbound_at
+// (ported from upstream); the suite drives it off priorCustomerMsgCount.
+vi.mock('@/lib/conversations/first-inbound', () => ({
+  claimFirstInboundMessage: vi.fn(async () => h.state.priorCustomerMsgCount === 0),
+}))
+
+// Account-scoped, forward-only message status sync — unit-tested in
+// message-status-sync.test.ts; here only the call is observed.
+vi.mock('@/lib/whatsapp/message-status-sync', () => ({
+  applyMessageStatus: h.applyMessageStatus,
+}))
+
 vi.mock('@/lib/whatsapp/wa-flows/submission', () => ({
   resolveFlowSubmission: h.resolveFlowSubmission,
   recordFlowSubmission: h.recordFlowSubmission,
@@ -922,5 +935,46 @@ describe('inbound webhook: WhatsApp calls (migration 052)', () => {
     })
 
     expect(h.state.callRowUpserts).toHaveLength(0)
+  })
+})
+
+describe('message status webhooks: account-scoped (ported GHSA fix)', () => {
+  it('resolves the account from the delivering number and syncs only within it', async () => {
+    h.applyMessageStatus.mockClear()
+    const body = {
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messaging_product: 'whatsapp',
+                metadata: { phone_number_id: 'pn-1', display_phone_number: '1' },
+                statuses: [
+                  {
+                    id: 'wamid.status-1',
+                    status: 'read',
+                    timestamp: '1700000000',
+                    recipient_id: '15551230000',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }
+    await POST({
+      text: async () => JSON.stringify(body),
+      headers: { get: () => 'sha256=stub' },
+    } as unknown as Request)
+    for (const cb of h.state.afterCallbacks) await cb()
+
+    expect(h.applyMessageStatus).toHaveBeenCalledTimes(1)
+    expect(h.applyMessageStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      'acc-1',
+      expect.objectContaining({ wamid: 'wamid.status-1', status: 'read' }),
+    )
   })
 })
