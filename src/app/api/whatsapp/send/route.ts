@@ -233,14 +233,18 @@ async function findOrCreateConversation(
   userId: string,
   contactId: string,
 ): Promise<FindOrCreateResult> {
-  const { data: existing } = await supabase
-    .from('conversations')
-    .select('id')
-    .eq('account_id', accountId)
-    .eq('contact_id', contactId)
-    .maybeSingle()
+  const findExisting = async () => {
+    const { data } = await supabase
+      .from('conversations')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('contact_id', contactId)
+      .maybeSingle()
+    return (data?.id as string | undefined) ?? null
+  }
 
-  if (existing) return { ok: true, id: existing.id }
+  const existingId = await findExisting()
+  if (existingId) return { ok: true, id: existingId }
 
   // A restricted member's own new thread is auto-assigned to them by the
   // BEFORE INSERT trigger in 040, so the `.select('id')` read-back below
@@ -257,6 +261,11 @@ async function findOrCreateConversation(
 
   if (error) {
     if (error.code === '23505') {
+      // Either a concurrent request created the thread between our read
+      // and the insert (reuse it), or it exists but this member's
+      // conversation scope (040) hides it.
+      const racedId = await findExisting()
+      if (racedId) return { ok: true, id: racedId }
       return { ok: false, reason: 'hidden' }
     }
     console.error('Error creating conversation for contact send:', error.message)

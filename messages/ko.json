@@ -1441,6 +1441,7 @@
       "category": "카테고리",
       "language": "언어",
       "langFixed": "템플릿이 Meta에 존재하면 언어가 고정됩니다.",
+      "categoryFixed": "승인된 템플릿의 카테고리는 변경할 수 없습니다.",
       "langHint": "Meta의 정확한 코드와 일치해야 합니다 — <code>en_US</code>와 <code>en</code>은 다른 코드입니다.",
 
       "header": "헤더",
