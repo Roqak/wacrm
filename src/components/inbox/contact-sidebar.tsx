@@ -38,7 +38,7 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
   const tSidebar = useTranslations("Inbox.sidebar");
   const tThread = useTranslations("Inbox.messageThread");
 
-  const { accountId } = useAuth();
+  const { accountId, user } = useAuth();
   const [copied, setCopied] = useState(false);
   const [deals, setDeals] = useState<Deal[]>([]);
   const [notes, setNotes] = useState<ContactNote[]>([]);
@@ -128,6 +128,8 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
       .insert({
         conversation_id: conversationId,
         sender_type: "agent",
+        // RLS (059): agents may only insert their own agent rows.
+        sender_id: user?.id ?? null,
         content_type: "call",
         content_text: tSidebar("callTimelineEntry"),
         status: "sent",
@@ -138,7 +140,7 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
       toast.error(tSidebar("callLogFailed"));
     }
     // Dep is the whole `contact` object; see handleCopyPhone.
-  }, [contact, conversationId, tSidebar]);
+  }, [contact, conversationId, tSidebar, user?.id]);
 
   const handleAddNote = useCallback(async () => {
     if (!contact || !newNote.trim()) return;

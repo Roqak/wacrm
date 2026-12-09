@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { supabaseAdmin } from '@/lib/automations/admin-client'
 
 import { getCurrentAccount, requireRole } from '@/lib/auth/account'
 import { encrypt } from '@/lib/whatsapp/encryption'
@@ -69,7 +70,10 @@ export async function POST() {
       )
     }
     const uploadedAt = new Date().toISOString()
-    const { error } = await supabase
+    // Service role: clients have no UPDATE on whatsapp_config (migration
+    // 060, ported from upstream). requireRole('admin') above is the gate,
+    // and the write stays scoped to the caller's account.
+    const { error } = await supabaseAdmin()
       .from('whatsapp_config')
       .update({
         flows_public_key: publicKeyPem,
