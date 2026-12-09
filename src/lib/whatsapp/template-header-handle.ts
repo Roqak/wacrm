@@ -4,6 +4,7 @@ import {
 } from '@/lib/whatsapp/meta-api'
 import type { TemplatePayload } from '@/lib/whatsapp/template-validators'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
+import { pinnedFetch } from '@/lib/webhooks/pinned-fetch'
 
 /**
  * Meta requires an `example.header_handle` (from the Resumable Upload
@@ -130,7 +131,7 @@ export async function ensureMediaHeaderHandle(
   // and for a manually-pasted public link).
   let res: Response
   try {
-    res = await fetch(payload.header_media_url, {
+    res = await pinnedFetch(payload.header_media_url, {
       // Do NOT follow redirects — a public URL could 3xx-bounce to an
       // internal address, defeating the guard above. Bound the request so
       // a hung host can't tie up the template-submit handler.
