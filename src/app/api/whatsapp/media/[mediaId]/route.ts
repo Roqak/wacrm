@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { getMediaUrl, downloadMedia } from '@/lib/whatsapp/meta-api'
 import { decrypt } from '@/lib/whatsapp/encryption'
+import { isMetaMediaId } from '@/lib/whatsapp/meta-media-url'
 
 export async function GET(
   request: Request,
@@ -10,7 +11,7 @@ export async function GET(
   try {
     const { mediaId } = await params
 
-    if (!mediaId) {
+    if (!mediaId || !isMetaMediaId(mediaId)) {
       return NextResponse.json(
         { error: 'Media ID is required' },
         { status: 400 }

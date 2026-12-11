@@ -9,6 +9,8 @@
  * instead of a runtime rejection from Meta.
  */
 
+import { isMetaMediaId, parseMetaMediaUrl } from './meta-media-url'
+
 const META_API_VERSION = 'v21.0'
 /** Exported for sibling Meta clients (e.g. `wa-flows/api.ts`). */
 export const META_API_BASE = `https://graph.facebook.com/${META_API_VERSION}`
@@ -20,7 +22,6 @@ export const META_API_BASE = `https://graph.facebook.com/${META_API_VERSION}`
 // for every call here except media download, which streams files up to
 // the 16 MB cap.
 const META_CALL_TIMEOUT_MS = 20_000
-const META_DOWNLOAD_TIMEOUT_MS = 60_000
 
 export async function metaFetch(
   url: string,
@@ -1213,6 +1214,7 @@ export async function getMediaUrl(
   args: GetMediaUrlArgs
 ): Promise<{ url: string; mimeType: string; fileSize: number | null }> {
   const { mediaId, accessToken } = args
+  if (!isMetaMediaId(mediaId)) throw new Error('Invalid Meta media id')
   const response = await metaFetch(`${META_API_BASE}/${mediaId}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
@@ -1234,6 +1236,42 @@ export async function getMediaUrl(
 export interface DownloadMediaArgs {
   downloadUrl: string
   accessToken: string
+  maxBytes?: number
+}
+
+export const META_MEDIA_MAX_BYTES = 100 * 1024 * 1024
+const META_MEDIA_TIMEOUT_MS = 60_000
+const META_MEDIA_MAX_REDIRECTS = 3
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+export class MediaTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`Media exceeds ${maxBytes} bytes`)
+    this.name = 'MediaTooLargeError'
+  }
+}
+
+async function readBodyCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel()
+    throw new MediaTooLargeError(maxBytes)
+  }
+  if (!response.body) return Buffer.alloc(0)
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel()
+      throw new MediaTooLargeError(maxBytes)
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks, total)
 }
 
 /**
@@ -1243,19 +1281,33 @@ export interface DownloadMediaArgs {
 export async function downloadMedia(
   args: DownloadMediaArgs
 ): Promise<{ buffer: Buffer; contentType: string }> {
-  const { downloadUrl, accessToken } = args
-  const response = await metaFetch(downloadUrl, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    // Streaming up to 16 MB — the 20s API timeout is too tight here.
-    timeoutMs: META_DOWNLOAD_TIMEOUT_MS,
-  })
-  if (!response.ok) {
-    throw new Error(`Media download failed: ${response.status}`)
+  const { accessToken, maxBytes = META_MEDIA_MAX_BYTES } = args
+  const signal = AbortSignal.timeout(META_MEDIA_TIMEOUT_MS)
+  let url = parseMetaMediaUrl(args.downloadUrl)
+  for (let redirects = 0; ; redirects++) {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: 'manual',
+      signal,
+    })
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location')
+      await response.body?.cancel()
+      if (!location || redirects >= META_MEDIA_MAX_REDIRECTS) {
+        throw new Error('Media download redirect could not be followed')
+      }
+      url = parseMetaMediaUrl(location, url.toString())
+      continue
+    }
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw new Error(`Media download failed: ${response.status}`)
+    }
+    const contentType =
+      response.headers.get('content-type') || 'application/octet-stream'
+    const buffer = await readBodyCapped(response, maxBytes)
+    return { buffer, contentType }
   }
-  const contentType =
-    response.headers.get('content-type') || 'application/octet-stream'
-  const buffer = Buffer.from(await response.arrayBuffer())
-  return { buffer, contentType }
 }
 
 // ============================================================
