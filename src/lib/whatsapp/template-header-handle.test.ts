@@ -1,9 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/lib/webhooks/pinned-fetch', () => ({
-  pinnedFetch: (url: string, init: RequestInit) => globalThis.fetch(url, init),
-  isBlockedDestinationError: () => false,
-}));
+vi.mock('@/lib/webhooks/pinned-fetch', () => {
+  class ResponseTooLargeError extends Error {
+    constructor(readonly maxBytes: number) {
+      super('too large');
+    }
+  }
+  return {
+    ResponseTooLargeError,
+    isBlockedDestinationError: () => false,
+    pinnedFetch: async (url: string, init: RequestInit, { maxResponseBytes = 0 } = {}) => {
+      const res = await globalThis.fetch(url, init);
+      const { arrayBuffer } = res;
+      res.arrayBuffer = async () => {
+        const bytes = await arrayBuffer.call(res);
+        if (bytes.byteLength > maxResponseBytes) throw new ResponseTooLargeError(maxResponseBytes);
+        return bytes;
+      };
+      return res;
+    },
+  };
+});
 
 // Stub the Meta resumable upload so the helper is tested in isolation.
 vi.mock('./meta-api', () => {

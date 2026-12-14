@@ -4,7 +4,7 @@ import {
 } from '@/lib/whatsapp/meta-api'
 import type { TemplatePayload } from '@/lib/whatsapp/template-validators'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
-import { pinnedFetch } from '@/lib/webhooks/pinned-fetch'
+import { pinnedFetch, ResponseTooLargeError } from '@/lib/webhooks/pinned-fetch'
 
 /**
  * Meta requires an `example.header_handle` (from the Resumable Upload
@@ -137,7 +137,7 @@ export async function ensureMediaHeaderHandle(
       // a hung host can't tie up the template-submit handler.
       redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
-    })
+    }, { maxResponseBytes: spec.maxBytes })
   } catch {
     throw new Error('Could not fetch the header media URL. Make sure it is publicly reachable.')
   }
@@ -152,16 +152,21 @@ export async function ensureMediaHeaderHandle(
     )
   }
 
-  const bytes = new Uint8Array(await res.arrayBuffer())
+  // pinnedFetch stops reading once the body passes the kind's ceiling, so
+  // an oversized (or endless) reply can't fill server memory first.
+  let bytes: Uint8Array<ArrayBuffer>
+  try {
+    bytes = new Uint8Array(await res.arrayBuffer())
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error(
+        `Header ${headerType} is larger than ${(err.maxBytes / (1024 * 1024)).toFixed(0)} MB, which is the limit.`,
+      )
+    }
+    throw new Error('Could not fetch the header media URL. Make sure it is publicly reachable.')
+  }
   if (bytes.byteLength === 0) {
     throw new Error('Header media is empty.')
-  }
-  if (bytes.byteLength > spec.maxBytes) {
-    throw new Error(
-      `Header ${headerType} is ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MB — the limit is ${(
-        spec.maxBytes / (1024 * 1024)
-      ).toFixed(0)} MB.`,
-    )
   }
 
   const mimeType = contentType && spec.allowedTypes.includes(contentType) ? contentType : spec.defaultType
