@@ -627,3 +627,40 @@ describe("triggerMatches — form_submitted", () => {
     expect(triggerMatches(automation(["f-1"]), {})).toBe(false);
   });
 });
+
+describe("condition steps — parent cycle guard", () => {
+  it("fails the run instead of recursing forever when step parents form a cycle", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.automations = [{
+      id: "a1",
+      account_id: ACCOUNT,
+      user_id: "u1",
+      name: "loop",
+      trigger_type: "new_message_received",
+      trigger_config: {},
+      is_active: true,
+    }];
+    // The stub answers every scope query with this one condition, which
+    // is what a row whose parent chain loops back to itself looks like.
+    h.state.steps = [{
+      id: "cond1",
+      automation_id: "a1",
+      step_type: "condition",
+      position: 0,
+      parent_step_id: "cond1",
+      branch: "yes",
+      step_config: { subject: "message_content", value: "x" },
+    }];
+
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "new_message_received",
+      contactId: "c1",
+      context: { message_text: "x" },
+    });
+
+    expect(h.state.logUpdates).toContainEqual(
+      expect.objectContaining({ error_message: "automation steps form a loop" }),
+    );
+  });
+});

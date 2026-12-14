@@ -270,6 +270,8 @@ interface ExecuteArgs {
   startPosition: number
   logId: string | null
   triggerEvent: string
+  /** Condition steps already entered on this path — a repeat means a parent cycle. */
+  scopeChain?: readonly string[]
 }
 
 async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
@@ -337,6 +339,11 @@ async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
 
     try {
       if (step.step_type === 'condition') {
+        // A parent_step_id cycle would recurse forever. Migration 062
+        // blocks new cycles; this stops any row written before it.
+        if ((args.scopeChain ?? []).includes(step.id)) {
+          throw new Error('automation steps form a loop')
+        }
         const cfg = step.step_config as ConditionStepConfig
         const taken = await evaluateCondition(cfg, args)
         results.push({
@@ -353,6 +360,7 @@ async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
           branch: taken ? 'yes' : 'no',
           startPosition: 0,
           logId: args.logId,
+          scopeChain: [...(args.scopeChain ?? []), step.id],
         })
         continue
       }
