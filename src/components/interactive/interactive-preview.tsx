@@ -1,6 +1,6 @@
 "use client";
 
-import { ClipboardList, List, Reply } from "lucide-react";
+import { ClipboardList, List, Phone, Reply } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { InteractiveMessagePayload } from "@/lib/whatsapp/interactive";
 
@@ -70,6 +70,15 @@ export function InteractivePreview({
         >
           <ClipboardList className="h-3.5 w-3.5" />
           <span className="truncate">{payload.cta || "Open form"}</span>
+        </button>
+      ) : payload.kind === "call" ? (
+        <button
+          type="button"
+          disabled
+          className="flex w-full items-center justify-center gap-1.5 border-t border-border py-2 text-sm font-medium text-primary"
+        >
+          <Phone className="h-3.5 w-3.5" />
+          <span className="truncate">{payload.display_text || "Call Now"}</span>
         </button>
       ) : (
         <button

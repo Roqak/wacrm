@@ -245,17 +245,20 @@ const sendMessageSchema = jsonSchema({
     interactive_payload: {
       type: 'object',
       description:
-        'Required when type=interactive. `kind` is `buttons`, `list`, or `flow` (a WhatsApp Form). ' +
+        'Required when type=interactive. `kind` is `buttons`, `list`, `flow` (a WhatsApp Form), or `call` (a "call us" button). ' +
+        'A call button needs `body`; optional `display_text` (button label, ≤ 20 chars) and `ttl_minutes` (1–43200, default 7 days). No header or footer. ' +
         'A form needs `body`, `flow_id` (Meta’s id — see GET /api/v1/forms) and `cta` (button label, ≤ 20 chars); ' +
         'optional `header`, `footer`, `screen` (defaults to the form’s first screen), `data` (initial screen data), ' +
         '`flow_action` (`navigate` | `data_exchange`). Only valid inside the 24h service window — outside it, send a template with a form button. ' +
         'Submissions arrive on the `form.submitted` webhook and at GET /api/v1/forms/{id}/responses.',
       properties: {
-        kind: { type: 'string', enum: ['buttons', 'list', 'flow'] },
+        kind: { type: 'string', enum: ['buttons', 'list', 'flow', 'call'] },
         body: { type: 'string' },
         header: { type: 'string' },
         footer: { type: 'string' },
         flow_id: { type: 'string' },
+        display_text: { type: 'string', maxLength: 20 },
+        ttl_minutes: { type: 'integer', minimum: 1, maximum: 43200 },
         cta: { type: 'string' },
         screen: { type: 'string' },
         data: { type: 'object' },

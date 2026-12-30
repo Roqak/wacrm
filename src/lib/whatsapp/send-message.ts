@@ -28,6 +28,7 @@ import {
   sendInteractiveButtons,
   sendInteractiveList,
   sendInteractiveFlow,
+  sendInteractiveCall,
   type MediaKind,
 } from '@/lib/whatsapp/meta-api';
 import {
@@ -462,6 +463,18 @@ export async function sendMessageToConversation(
           headerText: p.header || undefined,
           footerText: p.footer || undefined,
           buttons: p.buttons,
+          contextMessageId,
+        });
+        return result.messageId;
+      }
+      if (p.kind === 'call') {
+        const result = await sendInteractiveCall({
+          phoneNumberId: config.phone_number_id,
+          accessToken,
+          to: phone,
+          bodyText: p.body,
+          displayText: p.display_text || undefined,
+          ttlMinutes: p.ttl_minutes,
           contextMessageId,
         });
         return result.messageId;

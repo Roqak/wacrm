@@ -1,5 +1,6 @@
 import {
   sendInteractiveButtons,
+  sendInteractiveCall,
   sendInteractiveFlow,
   sendInteractiveList,
   sendMediaMessage,
@@ -309,6 +310,16 @@ interface SendInteractiveListEngineArgs {
   footerText?: string
 }
 
+interface SendInteractiveCallEngineArgs {
+  accountId: string
+  userId: string
+  conversationId: string
+  contactId: string
+  bodyText: string
+  displayText?: string
+  ttlMinutes?: number
+}
+
 /**
  * Send an interactive-button WhatsApp message from the Flows engine.
  *
@@ -336,9 +347,21 @@ export async function engineSendInteractiveList(
   return sendInteractiveViaMeta({ ...args, kind: 'list' })
 }
 
+/**
+ * Send a "call us" button from an automation. The customer taps it to
+ * call the business on WhatsApp (customer-initiated, so it works where
+ * business-initiated calling is unavailable).
+ */
+export async function engineSendInteractiveCall(
+  args: SendInteractiveCallEngineArgs,
+): Promise<{ whatsapp_message_id: string }> {
+  return sendInteractiveViaMeta({ ...args, kind: 'call' })
+}
+
 type SendInput =
   | (SendInteractiveButtonsEngineArgs & { kind: 'buttons' })
   | (SendInteractiveListEngineArgs & { kind: 'list' })
+  | (SendInteractiveCallEngineArgs & { kind: 'call' })
 
 async function sendInteractiveViaMeta(
   input: SendInput,
@@ -388,6 +411,17 @@ async function sendInteractiveViaMeta(
         buttons: input.buttons,
         headerText: input.headerText,
         footerText: input.footerText,
+      })
+      return r.messageId
+    }
+    if (input.kind === 'call') {
+      const r = await sendInteractiveCall({
+        phoneNumberId: config.phone_number_id,
+        accessToken,
+        to: phone,
+        bodyText: input.bodyText,
+        displayText: input.displayText,
+        ttlMinutes: input.ttlMinutes,
       })
       return r.messageId
     }
@@ -441,7 +475,14 @@ async function sendInteractiveViaMeta(
   // the inbox thread re-renders the buttons/rows the bot sent (round-
   // trip), matching the composer + automation send paths.
   const interactivePayload: InteractiveMessagePayload =
-    input.kind === 'buttons'
+    input.kind === 'call'
+      ? {
+          kind: 'call',
+          body: input.bodyText,
+          display_text: input.displayText,
+          ttl_minutes: input.ttlMinutes,
+        }
+      : input.kind === 'buttons'
       ? {
           kind: 'buttons',
           body: input.bodyText,

@@ -4,6 +4,7 @@ import {
   engineSendInteractiveButtons,
   engineSendInteractiveFlow,
   engineSendInteractiveList,
+  engineSendInteractiveCall,
 } from '@/lib/flows/meta-send'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
@@ -73,7 +74,7 @@ interface SendInteractiveArgs {
 }
 
 /**
- * Send an interactive (reply-buttons, list or WhatsApp Form) message
+ * Send an interactive (reply-buttons, list, WhatsApp Form or call button) message
  * from the automation engine.
  *
  * Delegates to the Flows interactive senders
@@ -103,6 +104,14 @@ export async function engineSendInteractive(
       headerText: payload.header,
       footerText: payload.footer,
       buttons: payload.buttons,
+    })
+  }
+  if (payload.kind === 'call') {
+    return engineSendInteractiveCall({
+      ...common,
+      bodyText: payload.body,
+      displayText: payload.display_text,
+      ttlMinutes: payload.ttl_minutes,
     })
   }
   return engineSendInteractiveList({

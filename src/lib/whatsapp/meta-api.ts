@@ -956,6 +956,74 @@ export async function sendInteractiveButtons(
   return { messageId: data.messages[0].id }
 }
 
+export interface SendInteractiveCallArgs {
+  phoneNumberId: string
+  accessToken: string
+  to: string
+  bodyText: string
+  /** Button label (≤ 20 chars). Meta defaults to "Call Now". */
+  displayText?: string
+  /** Minutes the button stays usable (1–43200). Meta defaults to 7 days. */
+  ttlMinutes?: number
+  /** Echoed back as `cta_payload` on the call webhooks (≤ 512 chars). */
+  payload?: string
+  contextMessageId?: string
+}
+
+/**
+ * Send a "call us" button (interactive type `voice_call`). Tapping it
+ * starts a customer-initiated WhatsApp call to this number, which the
+ * Calling webhooks deliver like any inbound call. Needs an open 24-hour
+ * customer service window, and Calling enabled on the number. Meta
+ * allows no header or footer on this type.
+ */
+export async function sendInteractiveCall(
+  args: SendInteractiveCallArgs
+): Promise<MetaSendResult> {
+  const { phoneNumberId, accessToken, to, bodyText, displayText, ttlMinutes, payload, contextMessageId } = args
+  validateInteractiveBody(bodyText)
+  if (displayText !== undefined && (displayText.trim() === '' || displayText.length > 20)) {
+    throw new Error('Call button label must be 1-20 characters.')
+  }
+  if (ttlMinutes !== undefined && (!Number.isInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 43_200)) {
+    throw new Error('Call button expiry must be 1-43200 minutes.')
+  }
+  if (payload !== undefined && payload.length > 512) {
+    throw new Error('Call button payload exceeds 512 chars.')
+  }
+
+  const parameters: Record<string, unknown> = {}
+  if (displayText) parameters.display_text = displayText
+  if (ttlMinutes !== undefined) parameters.ttl_minutes = ttlMinutes
+  if (payload) parameters.payload = payload
+
+  const action: Record<string, unknown> = { name: 'voice_call' }
+  if (Object.keys(parameters).length > 0) action.parameters = parameters
+
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'interactive',
+    interactive: { type: 'voice_call', body: { text: bodyText }, action },
+  }
+  if (contextMessageId) body.context = { message_id: contextMessageId }
+
+  const response = await metaFetch(`${META_API_BASE}/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
+  const data = await response.json()
+  return { messageId: data.messages[0].id }
+}
+
 export interface InteractiveListRow {
   /** Stable id sent back in the webhook when tapped (≤ 200 chars). */
   id: string

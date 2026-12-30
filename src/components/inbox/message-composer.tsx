@@ -22,6 +22,7 @@ import {
   Plus,
   MessageSquareDashed,
   Zap,
+  PhoneCall,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { GatedButton } from "@/components/ui/gated-button";
@@ -53,6 +54,7 @@ import { useTranslations } from "next-intl";
 import {
   InteractiveBuilder,
   blankButtonsPayload,
+  blankCallPayload,
 } from "@/components/interactive/interactive-builder";
 import { validateInteractivePayload } from "@/lib/whatsapp/interactive";
 import type { InteractiveMessagePayload, QuickReply } from "@/types";
@@ -730,6 +732,13 @@ export function MessageComposer({
               <DropdownMenuItem onClick={() => openInteractiveBuilder()}>
                 <MessageSquareDashed className="mr-2 h-4 w-4" />
                 {t("interactiveMessage")}
+              </DropdownMenuItem>
+              {/* A "call us" button: the customer taps it to call the
+                  business on WhatsApp. Customer-initiated, so it works
+                  where Meta blocks calling the customer (e.g. Nigeria). */}
+              <DropdownMenuItem onClick={() => openInteractiveBuilder(blankCallPayload())}>
+                <PhoneCall className="mr-2 h-4 w-4" />
+                {t("askToCall")}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => setQuickReplyOpen(true)}>
                 <Zap className="mr-2 h-4 w-4" />

@@ -11,6 +11,16 @@ and polish.
 
 ## [Unreleased]
 
+**"Ask customer to call" button.** The inbox composer's **+** menu has
+**Ask customer to call**. It sends the customer a WhatsApp message with
+a call button (label and expiry editable). When they tap it, they call
+your business number on WhatsApp and it rings in the dashboard like any
+incoming call. It is customer-initiated, so it works in countries where
+Meta does not allow businesses to call customers, such as Nigeria. It
+needs an open 24-hour conversation window and Calling enabled on the
+number. It is also available as `kind: "call"` on interactive messages
+in the public API, and in the interactive builder used by quick replies.
+
 **Private media storage.** Uploaded files (chat attachments, inbound
 media copies, template header samples, flow media, avatars) are no
 longer reachable by public link. The `avatars`, `flow-media` and
