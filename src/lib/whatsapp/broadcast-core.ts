@@ -73,8 +73,8 @@ interface PlannedRecipient {
 
 export interface BroadcastPlan {
   broadcastId: string;
-  /** Tenancy for WhatsApp Form token bookkeeping. */
-  accountId?: string;
+  /** Tenancy: form-token bookkeeping, and signing private header media for Meta. */
+  accountId: string;
   templateName: string;
   templateLanguage: string;
   phoneNumberId: string;
@@ -298,6 +298,7 @@ export async function deliverBroadcast(
           phoneNumberId: plan.phoneNumberId,
           accessToken: plan.accessToken,
           to: variant,
+          accountId: plan.accountId,
           templateName: plan.templateName,
           language: plan.templateLanguage,
           template: plan.templateRow ?? undefined,

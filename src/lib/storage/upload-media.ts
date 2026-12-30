@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/client";
+import { mediaProxyUrl, type MediaBucket } from "./media-ref";
 
 /**
  * Shared media-upload helper for Supabase Storage buckets that use the
@@ -77,22 +78,27 @@ export function buildMediaPath(
 }
 
 export interface UploadAccountMediaResult {
-  /** Public URL Meta can fetch at send time. */
-  publicUrl: string;
+  /**
+   * App link to the object (`/api/media/<bucket>/<path>`). The buckets
+   * are private: the media route checks the viewer's business and
+   * redirects to a short-lived signed URL, and Meta sends sign it
+   * server-side (storage/media-access.ts).
+   */
+  mediaUrl: string;
   /** Storage object path (account-scoped). */
   path: string;
 }
 
 /**
- * Upload a file to an account-scoped Storage bucket and return its public
- * URL. Throws with a user-facing message on auth / account-resolution /
+ * Upload a file to an account-scoped Storage bucket and return its app
+ * link (see `mediaUrl`). Throws with a user-facing message on auth / account-resolution /
  * upload failure — callers surface it via a toast.
  *
  * Size validation is the caller's responsibility (limits can differ per
  * feature); `MEDIA_MAX_BYTES` is exported for the common case.
  */
 export async function uploadAccountMedia(
-  bucket: string,
+  bucket: MediaBucket,
   file: File,
 ): Promise<UploadAccountMediaResult> {
   const supabase = createClient();
@@ -125,17 +131,13 @@ export async function uploadAccountMedia(
   });
   if (upErr) throw new Error(upErr.message);
 
-  const {
-    data: { publicUrl },
-  } = supabase.storage.from(bucket).getPublicUrl(path);
-
-  return { publicUrl, path };
+  return { mediaUrl: mediaProxyUrl(bucket, path), path };
 }
 
 /**
  * Delete a previously-uploaded object. Used to GC media that was staged
  * (uploaded) but never sent — a cancelled draft or a failed Meta send —
- * so abandoned attachments don't accumulate in the public bucket. The
+ * so abandoned attachments don't accumulate in the bucket. The
  * DELETE is gated by the same account-scoped RLS policy as the upload,
  * so a caller can only remove objects under their own account folder.
  *

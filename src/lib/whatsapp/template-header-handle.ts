@@ -5,6 +5,7 @@ import {
 import type { TemplatePayload } from '@/lib/whatsapp/template-validators'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
 import { pinnedFetch, ResponseTooLargeError } from '@/lib/webhooks/pinned-fetch'
+import { resolveMetaMediaLink } from '@/lib/storage/media-access'
 
 /**
  * Meta requires an `example.header_handle` (from the Resumable Upload
@@ -95,6 +96,7 @@ const EXT_BY_TYPE: Record<string, string> = {
 export async function ensureMediaHeaderHandle(
   payload: TemplatePayload,
   accessToken: string,
+  accountId: string,
 ): Promise<void> {
   const headerType = payload.header_type
   if (!headerType || headerType === 'text') return
@@ -123,7 +125,10 @@ export async function ensureMediaHeaderHandle(
   // link-local / reserved address. Same guard, same message as the two
   // other outbound-fetch call sites (see lib/webhooks/ssrf.ts) — matching
   // the unreachable-host message keeps the failure from being an oracle.
-  if (!(await isDeliverableUrl(payload.header_media_url))) {
+  // A link into our private storage is first signed (after checking it
+  // belongs to this account), so the fetch below can read it.
+  const sampleUrl = await resolveMetaMediaLink(payload.header_media_url, accountId)
+  if (!(await isDeliverableUrl(sampleUrl))) {
     throw new Error('Could not fetch the header media URL. Make sure it is publicly reachable.')
   }
 
@@ -131,7 +136,7 @@ export async function ensureMediaHeaderHandle(
   // and for a manually-pasted public link).
   let res: Response
   try {
-    res = await pinnedFetch(payload.header_media_url, {
+    res = await pinnedFetch(sampleUrl, {
       // Do NOT follow redirects — a public URL could 3xx-bounce to an
       // internal address, defeating the guard above. Bound the request so
       // a hung host can't tie up the template-submit handler.

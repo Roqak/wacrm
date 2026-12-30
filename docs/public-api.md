@@ -137,7 +137,10 @@ curl -X POST https://your-crm.example.com/api/v1/messages \
 
 `type` is `text` (default), `template`, or a media kind (`image` /
 `video` / `document` / `audio`). Media needs `media_url` (and optional
-`filename`); `text` doubles as the caption. `template` needs a
+`filename`); `text` doubles as the caption. `media_url` is either a
+public `https` URL or an `/api/media/…` URL from one of your own
+messages; the latter is sent to Meta as a signed link valid for 24
+hours. `template` needs a
 `template` object:
 
 ```jsonc
@@ -250,6 +253,13 @@ Paginated. Each message includes its `direction` (`inbound` /
 `"Call (4:32)"` or `"Missed call"`); the call's final status and duration
 are not on the row. The conversation is verified to belong to your account
 first (`404` otherwise).
+
+Attachments stored by wacrm have a `media_url` of the form
+`/api/media/<bucket>/<path>`, relative to your deployment. The storage
+buckets are private, so fetch it from your deployment with the same
+`Authorization: Bearer …` header (scope `messages:read`). The response
+is a `302` redirect to a signed Supabase Storage URL that expires after
+15 minutes. Media belonging to another account returns `404`.
 
 ### `POST /api/v1/broadcasts`
 

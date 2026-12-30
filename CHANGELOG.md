@@ -11,6 +11,23 @@ and polish.
 
 ## [Unreleased]
 
+**Private media storage.** Uploaded files (chat attachments, inbound
+media copies, template header samples, flow media, avatars) are no
+longer reachable by public link. The `avatars`, `flow-media` and
+`chat-media` buckets are private. Files are served through
+`/api/media/<bucket>/<path>`, which checks that the viewer belongs to
+the business that owns the file (or, for avatars, any business the
+person is a member of) and redirects to a 15-minute signed URL. Sends
+to Meta use a 24-hour signed URL created on the server. The branding
+logo is a typed URL, not a stored file, so it stays public.
+
+> **Migration required:** apply `065_private_storage_buckets.sql`
+> **after** deploying this version. It makes the buckets private and
+> rewrites stored public links to the `/api/media` form. Applied before
+> the deploy, images would break until the new code is live. API
+> clients reading `media_url` now receive the relative `/api/media/...`
+> link, which is fetched with the same API key (`messages:read`).
+
 **Choose the call ringtone.** Settings → Appearance → Sound now has an
 **Incoming call ringtone** picker: Classic (the previous sound), Phone,
 Marimba, Digital, Gentle, or Silent. Picking one plays it. The choice is

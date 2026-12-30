@@ -235,7 +235,7 @@ export async function submitTemplate(
     // plain URL at creation). Derive it from header_media_url before
     // building the payload.
     try {
-      await ensureMediaHeaderHandle(payload, accessToken)
+      await ensureMediaHeaderHandle(payload, accessToken, accountId)
     } catch (e) {
       throw new TemplateLifecycleError(
         e instanceof Error ? e.message : 'Media-header upload failed.',
@@ -362,7 +362,7 @@ export async function editTemplate(
     // Image headers need a fresh Resumable-Upload handle on every edit
     // (Meta replaces components wholesale). Derive from header_media_url.
     try {
-      await ensureMediaHeaderHandle(payload, accessToken)
+      await ensureMediaHeaderHandle(payload, accessToken, accountId)
     } catch (e) {
       throw new TemplateLifecycleError(
         e instanceof Error ? e.message : 'Media-header upload failed.',
