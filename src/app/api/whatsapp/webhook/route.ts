@@ -409,7 +409,7 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
       // the outcome — a row the panel shows is the contract, and the
       // catch-all below must still record if a branch throws.
       try {
-        await processChange(change)
+        await processChange(change, entry.id)
       } catch (error) {
         console.error('Error processing webhook change:', error)
         await logWebhookEvent({
@@ -436,7 +436,12 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
   }
 }
 
-async function processChange(change: WhatsAppWebhookEntry['changes'][number]) {
+async function processChange(
+  change: WhatsAppWebhookEntry['changes'][number],
+  // `entry.id` — the WABA id for template events. Template updates are
+  // scoped to the accounts connected to it (ported from upstream 9468def).
+  entryId?: string,
+) {
   // Template-lifecycle events (status / quality / components
   // updates from Meta) come in on a different change.field and
   // have a different value shape — route them through the
@@ -444,7 +449,7 @@ async function processChange(change: WhatsAppWebhookEntry['changes'][number]) {
   // don't try to read message-shaped fields off a template event.
   if (isTemplateWebhookField(change.field)) {
     await handleTemplateWebhookChange(
-      { field: change.field, value: change.value as unknown },
+      { field: change.field, value: change.value as unknown, wabaId: entryId },
       supabaseAdmin(),
     )
     await logWebhookEvent({
@@ -730,11 +735,17 @@ async function handleStatusUpdate(
   //    sent/delivered/read/failed counts automatically.
   const tsIso = new Date(parseInt(status.timestamp) * 1000).toISOString()
 
-  const { data: recipient, error: recFetchErr } = await supabaseAdmin()
-    .from('broadcast_recipients')
-    .select('id, status')
-    .eq('whatsapp_message_id', status.id)
-    .maybeSingle()
+  // Scoped to the account that owns the delivering number (ported from
+  // upstream 9468def): a wamid is not globally unique, and an event whose
+  // number matches no account must change nothing.
+  const { data: recipient, error: recFetchErr } = accountId
+    ? await supabaseAdmin()
+        .from('broadcast_recipients')
+        .select('id, status, broadcasts!inner(account_id)')
+        .eq('whatsapp_message_id', status.id)
+        .eq('broadcasts.account_id', accountId)
+        .maybeSingle()
+    : { data: null, error: null }
 
   if (recFetchErr) {
     console.error('Error fetching broadcast recipient:', recFetchErr)

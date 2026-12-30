@@ -20,6 +20,8 @@ const h = vi.hoisted(() => ({
     upsertCalls: [] as { row: Record<string, unknown>; options: unknown }[],
     /** whatsapp_calls upsert + update chains (migration 052). */
     callRowUpserts: [] as { row: Record<string, unknown>; options: unknown }[],
+    /** Account filter used by the status webhook's broadcast lookup. */
+    recipientScopes: [] as { col: string; val: unknown }[],
     callRowUpdates: [] as {
       patch: Record<string, unknown>
       col: string
@@ -97,10 +99,15 @@ vi.mock('@supabase/supabase-js', () => ({
           }
         case 'broadcast_recipients':
           // flagBroadcastReplyIfAny: select().eq().eq().in().order().limit()
+          // status mirror: select().eq(wamid).eq('broadcasts.account_id').maybeSingle()
           return {
             select: () => ({
               eq: () => ({
-                eq: () => ({
+                eq: (col: string, val: unknown) => ({
+                  maybeSingle: () => {
+                    h.state.recipientScopes.push({ col, val })
+                    return Promise.resolve({ data: null, error: null })
+                  },
                   in: () => ({
                     order: () => ({
                       limit: () =>
@@ -941,6 +948,7 @@ describe('inbound webhook: WhatsApp calls (migration 052)', () => {
 describe('message status webhooks: account-scoped (ported GHSA fix)', () => {
   it('resolves the account from the delivering number and syncs only within it', async () => {
     h.applyMessageStatus.mockClear()
+    h.state.recipientScopes = []
     const body = {
       entry: [
         {
@@ -970,6 +978,7 @@ describe('message status webhooks: account-scoped (ported GHSA fix)', () => {
     } as unknown as Request)
     for (const cb of h.state.afterCallbacks) await cb()
 
+    expect(h.state.recipientScopes).toEqual([{ col: 'broadcasts.account_id', val: 'acc-1' }])
     expect(h.applyMessageStatus).toHaveBeenCalledTimes(1)
     expect(h.applyMessageStatus).toHaveBeenCalledWith(
       expect.anything(),
