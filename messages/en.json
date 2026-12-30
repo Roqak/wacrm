@@ -1547,7 +1547,8 @@
         "status": "Status",
         "template": "Template",
         "verification": "Handshake",
-        "error": "Error"
+        "error": "Error",
+        "call": "Call"
       },
       "status": {
         "processed": "Processed",
@@ -2037,5 +2038,23 @@
       "reindexTooltip": "Re-embed all documents (e.g. after adding an embeddings key)",
       "loading": "Loading…"
     }
+  },
+  "Calls": {
+    "incomingTitle": "Incoming WhatsApp call",
+    "unknownCaller": "Unknown caller",
+    "answer": "Answer",
+    "decline": "Decline",
+    "hangUp": "Hang up",
+    "mute": "Mute",
+    "unmute": "Unmute",
+    "connecting": "Connecting…",
+    "onCall": "On call",
+    "micDenied": "Microphone access is needed to answer calls. Allow it in your browser and try again.",
+    "takenByTeammate": "A teammate already took this call, or it has ended.",
+    "answerFailed": "Couldn't answer the call: {error}",
+    "actionFailed": "Call action failed: {error}",
+    "ended": "Call ended",
+    "connectionLost": "Call connection lost",
+    "unsupported": "This browser can't answer calls (no WebRTC support)."
   }
 }

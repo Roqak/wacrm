@@ -40,6 +40,7 @@ const EVENT_TYPE_STYLES: Record<WebhookEventLog['event_type'], string> = {
   template: 'bg-secondary text-secondary-foreground',
   verification: 'bg-blue-500/10 text-blue-600 dark:text-blue-400',
   error: 'bg-destructive/10 text-destructive',
+  call: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
 };
 
 const STATUS_STYLES: Record<WebhookEventLog['status'], string> = {

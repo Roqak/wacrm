@@ -114,7 +114,7 @@ export interface WebhookEventLog {
   id: string;
   account_id: string | null;
   phone_number_id: string | null;
-  event_type: "message" | "status" | "template" | "verification" | "error";
+  event_type: "message" | "status" | "template" | "verification" | "error" | "call";
   status: "processed" | "ignored" | "dropped" | "error";
   summary: string | null;
   /** The raw Meta value body or error context. */
@@ -270,6 +270,29 @@ export type ContentType =
    */
   | 'call';
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
+
+/** A row of `whatsapp_calls` (migrations 052 + 053). */
+export interface WhatsAppCallRow {
+  id: string;
+  account_id: string;
+  phone_number_id: string | null;
+  call_id: string;
+  contact_id: string | null;
+  conversation_id: string | null;
+  direction: 'USER_INITIATED' | 'BUSINESS_INITIATED';
+  /** Null while the call is ringing / in progress; set on terminate. */
+  status: string | null;
+  /** The customer's SDP offer; present on user-initiated calls. */
+  sdp_offer: string | null;
+  /** The agent who answered or declined the call. */
+  answered_by: string | null;
+  answered_at: string | null;
+  start_time: string | null;
+  end_time: string | null;
+  duration_seconds: number | null;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface Message {
   id: string;

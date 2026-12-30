@@ -234,6 +234,15 @@ BEGIN
       'messages_content_type_check does not allow ''call'' — migration 052 CHECK widening did not apply';
   END IF;
 
+  -- Browser call answering (053): offer SDP + claim columns.
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'whatsapp_calls'
+      AND column_name = 'answered_by'
+  ) THEN
+    RAISE EXCEPTION 'whatsapp_calls.answered_by is missing — migration 053 did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

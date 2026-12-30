@@ -739,6 +739,8 @@ describe('inbound webhook: WhatsApp calls (migration 052)', () => {
       conversation_id: 'conv-1',
       status: null,
       duration_seconds: null,
+      // The offer the answering browser feeds to WebRTC (migration 053).
+      sdp_offer: '<<SDP>>',
     })
 
     // The timeline projection waits for terminate.
@@ -775,6 +777,8 @@ describe('inbound webhook: WhatsApp calls (migration 052)', () => {
       start_time: '2023-11-14T22:13:20.000Z',
       end_time: '2023-11-14T22:14:20.000Z',
     })
+    // Terminate must not wipe the stored connect offer.
+    expect(h.state.callRowUpserts[0].row).not.toHaveProperty('sdp_offer')
 
     // Projection message keyed by the call id, summarised.
     expect(h.state.upsertCalls).toHaveLength(1)

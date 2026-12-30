@@ -1257,3 +1257,51 @@ export async function downloadMedia(
   const buffer = Buffer.from(await response.arrayBuffer())
   return { buffer, contentType }
 }
+
+// ============================================================
+// Calling (answering user-initiated calls)
+// ============================================================
+//
+// POST /{phone_number_id}/calls drives a call Meta has rung us with:
+//   pre_accept  hand Meta our SDP answer early so media can connect
+//               before the call is formally picked up (avoids clipped
+//               audio at the start)
+//   accept      pick up — same SDP answer
+//   reject      decline a ringing call
+//   terminate   hang up an accepted call
+// Reference: developers.facebook.com/docs/whatsapp/cloud-api/calling
+
+export type CallAction = 'pre_accept' | 'accept' | 'reject' | 'terminate'
+
+export interface SendCallActionArgs {
+  phoneNumberId: string
+  accessToken: string
+  callId: string
+  action: CallAction
+  /** SDP answer — required for pre_accept / accept, ignored otherwise. */
+  sdp?: string
+}
+
+export async function sendCallAction(args: SendCallActionArgs): Promise<void> {
+  const { phoneNumberId, accessToken, callId, action, sdp } = args
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    call_id: callId,
+    action,
+  }
+  if (action === 'pre_accept' || action === 'accept') {
+    if (!sdp) throw new Error(`An SDP answer is required to ${action} a call`)
+    body.session = { sdp_type: 'answer', sdp }
+  }
+  const response = await metaFetch(`${META_API_BASE}/${phoneNumberId}/calls`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
+}

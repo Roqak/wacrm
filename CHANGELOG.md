@@ -15,8 +15,7 @@ and polish.
 calls are now logged to the CRM: the conversation timeline shows each
 terminated call as an entry ("Call (4:32)", "Missed call"), closed
 threads re-open after a missed customer call, and a `call.ended`
-outbound webhook fires when a call ends. wacrm only records calls —
-it never answers or places one. Enable it by subscribing your Meta
+outbound webhook fires when a call ends. Enable it by subscribing your Meta
 app's webhook to the **`calls`** field (the Cloud API's
 `messages` field alone carries no call events).
 
@@ -26,12 +25,25 @@ app's webhook to the **`calls`** field (the Cloud API's
 > members read access). No backfill — calls made before the update were
 > never recorded and so cannot be reconstructed.
 
+**Answer WhatsApp calls in the browser.** With Calling enabled on the
+number, an incoming customer call now rings every agent's open
+dashboard (any page) with Answer / Decline. Answering connects the
+call over WebRTC from the agent's browser — microphone permission
+required — with mute and hang-up controls; the first agent to answer
+takes the call and everyone else stops ringing. The call still lands in
+the timeline as "Call (m:ss)" when it ends. Calls only ring while an
+agent has wacrm open; answered calls are billed per minute by Meta.
+
+> **Migration required:** apply
+> `supabase/migrations/053_whatsapp_call_answering.sql` (stores the
+> caller's SDP offer, adds `answered_by` / `answered_at`, and adds
+> `whatsapp_calls` to the realtime publication).
+
 Outbound calls: agents can click-to-dial a customer via the
 **Call on WhatsApp** button in the contact panel — it opens the agent's
 own WhatsApp against the contact (via `wa.me`) and writes a timeline
-entry. wacrm itself never places or answers calls; API-dialed calling
-(self-hosted WebRTC media + per-minute Meta pricing + call-permission
-management) is out of scope.
+entry. API-dialed outbound calling (call-permission management +
+per-minute Meta pricing) is out of scope.
 
 Per-member conversation visibility: an admin can now limit a teammate to
 the conversations assigned to them. Ollama joins OpenAI and Anthropic as

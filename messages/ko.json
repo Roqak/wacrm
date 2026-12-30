@@ -1547,7 +1547,8 @@
         "status": "상태",
         "template": "템플릿",
         "verification": "핸드셰이크",
-        "error": "오류"
+        "error": "오류",
+        "call": "통화"
       },
       "status": {
         "processed": "처리됨",
@@ -2037,5 +2038,23 @@
       "reindexTooltip": "모든 문서를 다시 임베딩합니다 (예: 임베딩 키 추가 후)",
       "loading": "불러오는 중…"
     }
+  },
+  "Calls": {
+    "incomingTitle": "WhatsApp 수신 전화",
+    "unknownCaller": "알 수 없는 발신자",
+    "answer": "받기",
+    "decline": "거절",
+    "hangUp": "끊기",
+    "mute": "음소거",
+    "unmute": "음소거 해제",
+    "connecting": "연결 중…",
+    "onCall": "통화 중",
+    "micDenied": "전화를 받으려면 마이크 권한이 필요합니다. 브라우저에서 허용한 뒤 다시 시도하세요.",
+    "takenByTeammate": "다른 팀원이 이미 전화를 받았거나 통화가 종료되었습니다.",
+    "answerFailed": "전화를 받지 못했습니다: {error}",
+    "actionFailed": "통화 작업 실패: {error}",
+    "ended": "통화 종료",
+    "connectionLost": "통화 연결이 끊어졌습니다",
+    "unsupported": "이 브라우저에서는 전화를 받을 수 없습니다 (WebRTC 미지원)."
   }
 }

@@ -730,12 +730,14 @@ async function handleStatusUpdate(status: {
 // ============================================================
 // WhatsApp calls (the 'calls' webhook field — migration 052).
 //
-// wacrm records calls; it does not host call media. Accepting or
-// placing a call needs a WebRTC media stack with an SDP connection
-// (developers.facebook.com/docs/whatsapp/cloud-api/calling), which is
-// beyond this route's job. So:
+// This route records calls; it does not host call media. Answering
+// happens in the agent's browser over WebRTC (migration 053,
+// /api/whatsapp/calls, components/calls/incoming-call.tsx), fed by the
+// SDP offer stored here. So:
 //
-//   connect   → a canonical whatsapp_calls row (later events update it).
+//   connect   → a canonical whatsapp_calls row (later events update it);
+//               a user-initiated connect also stores the customer's SDP
+//               offer, whose INSERT rings the dashboard.
 //   terminate → same row finalized (status/start/end/duration) PLUS a
 //               projection row in `messages` (content_type 'call',
 //               message_id = the call id) so the inbox timeline, the
@@ -779,7 +781,7 @@ function callSummary(call: WhatsAppCall, direction: string): string {
     return `Call (${duration ?? 'completed'})`
   }
   return direction === 'USER_INITIATED'
-    ? 'Missed call' // the user rang, we never connect in wacrm
+    ? 'Missed call' // the user rang and no agent answered
     : `Call not completed${status ? ` (${status})` : ''}`
 }
 
@@ -928,10 +930,18 @@ async function upsertWhatsAppCall(
   }
 ) {
   const finalStatus = callFinalStatus(call.status)
+  // Only a user-initiated connect carries the offer the browser answers.
+  // Other events leave the column out of the upsert so a later terminate
+  // never wipes it.
+  const offer =
+    call.event === 'connect' && call.session?.sdp_type === 'offer' && call.session.sdp
+      ? { sdp_offer: call.session.sdp }
+      : {}
   const { error } = await supabaseAdmin()
     .from('whatsapp_calls')
     .upsert(
       {
+        ...offer,
         account_id: accountId,
         phone_number_id: phoneNumberId,
         call_id: call.id,
