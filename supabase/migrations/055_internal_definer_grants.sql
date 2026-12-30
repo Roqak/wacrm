@@ -1,3 +1,4 @@
+-- Ported from upstream ArnasDon/wacrm 044_internal_definer_grants.sql (renumbered 055).
 REVOKE ALL ON FUNCTION public._bcast_bump(UUID, TEXT, INTEGER) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._bcast_bump(UUID, TEXT, INTEGER) TO service_role;
 
