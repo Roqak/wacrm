@@ -11,6 +11,21 @@ and polish.
 
 ## [Unreleased]
 
+**Inbox improvements** (ported from upstream):
+
+- **Clickable links.** Web links (`https://…` or `www.…`) in message
+  text, captions and interactive replies open in a new tab.
+- **Browser notifications.** Turn them on in **Settings → Your profile**.
+  You get a desktop notification for each new customer message in your
+  active business, unless you are already looking at that conversation.
+  Clicking it opens the conversation.
+- **Start a conversation.** The inbox has a **New message** button.
+  Pick an existing contact: if you already have a conversation with them
+  it opens, otherwise you send an approved template to start one.
+- **AI typing indicator.** While the AI auto-reply is generating an
+  answer, the customer sees "typing…" and their message is marked read.
+  It is best-effort: if it fails, the reply still goes out.
+
 **"Ask customer to call" button.** The inbox composer's **+** menu has
 **Ask customer to call**. It sends the customer a WhatsApp message with
 a call button (label and expiry editable). When they tap it, they call
