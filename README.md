@@ -27,6 +27,10 @@ clone or fork it to run your own CRM.
   agents working one number, per-conversation assignment, status, and
   notes.
 - **Contacts + tags + custom fields**, CSV import, deduplication.
+- **WhatsApp call tracking** — voice/video calls show in the
+  conversation timeline as entries ("Call (4:32)", "Missed call");
+  wacrm records calls, it never answers or places one. Requires the
+  Meta app's webhook subscription to include the `calls` field.
 - **Sales pipelines** (Kanban) with deals linked to conversations.
 - **Broadcasts** with Meta-approved templates, delivery + read
   tracking, per-recipient variable substitution.

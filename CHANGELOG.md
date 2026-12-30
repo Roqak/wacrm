@@ -11,6 +11,21 @@ and polish.
 
 ## [Unreleased]
 
+**WhatsApp call tracking.** Inbound and outbound WhatsApp voice/video
+calls are now logged to the CRM: the conversation timeline shows each
+terminated call as an entry ("Call (4:32)", "Missed call"), closed
+threads re-open after a missed customer call, and a `call.ended`
+outbound webhook fires when a call ends. wacrm only records calls —
+it never answers or places one. Enable it by subscribing your Meta
+app's webhook to the **`calls`** field (the Cloud API's
+`messages` field alone carries no call events).
+
+> **Migration required:** apply `supabase/migrations/052_whatsapp_calls.sql`
+> (adds the `whatsapp_calls` table, widens the `messages.content_type`
+> and webhook-log event CHECKs with `'call'`, and gives authenticated
+> members read access). No backfill — calls made before the update were
+> never recorded and so cannot be reconstructed.
+
 Per-member conversation visibility: an admin can now limit a teammate to
 the conversations assigned to them. Ollama joins OpenAI and Anthropic as
 an AI provider — including a server you run yourself, so conversations

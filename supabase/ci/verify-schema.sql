@@ -220,6 +220,20 @@ BEGIN
         'ai_usage_log still rejects mode = ''suggestions'' — migration 044 did not widen the CHECK';
   END;
 
+  -- Call tracking (052): table + the widened content_type CHECK that
+  -- lets terminated calls project into the timeline as messages.
+  IF to_regclass('public.whatsapp_calls') IS NULL THEN
+    RAISE EXCEPTION 'public.whatsapp_calls is missing — migration 052 did not apply';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.messages'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%''call''%'
+  ) THEN
+    RAISE EXCEPTION
+      'messages_content_type_check does not allow ''call'' — migration 052 CHECK widening did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

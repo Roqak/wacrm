@@ -245,7 +245,10 @@ to another account.
 List a conversation's messages, newest first. Scope: `messages:read`.
 Paginated. Each message includes its `direction` (`inbound` /
 `outbound`), `status` (delivery state), `whatsapp_message_id`, and
-`content_*`. The conversation is verified to belong to your account
+`content_*`. WhatsApp voice/video calls appear as rows with
+`content_type: "call"` (`content_text` holds the human summary, e.g.
+`"Call (4:32)"` or `"Missed call"`); the call's final status and duration
+are not on the row. The conversation is verified to belong to your account
 first (`404` otherwise).
 
 ### `POST /api/v1/broadcasts`
@@ -324,6 +327,7 @@ things happen in your account. **Migration required:** apply
 | `message.status_updated` | A message you sent changed delivery status        |
 | `conversation.created`   | A new conversation is opened for a contact        |
 | `form.submitted`         | A contact submits a WhatsApp Form                 |
+| `call.ended`             | A WhatsApp call with a contact ended              |
 
 ### Managing endpoints
 

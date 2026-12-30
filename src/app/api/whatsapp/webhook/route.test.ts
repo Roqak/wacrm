@@ -17,12 +17,21 @@ const h = vi.hoisted(() => ({
     replyContextParent: null as { id: string } | null,
     conversation: { id: 'conv-1', unread_count: 0, account_id: 'acc-1' },
     upsertCalls: [] as { row: Record<string, unknown>; options: unknown }[],
+    /** whatsapp_calls upsert + update chains (migration 052). */
+    callRowUpserts: [] as { row: Record<string, unknown>; options: unknown }[],
+    callRowUpdates: [] as {
+      patch: Record<string, unknown>
+      col: string
+      val: unknown
+    }[],
     rpcCalls: [] as { name: string; args: Record<string, unknown> }[],
     afterCallbacks: [] as (() => Promise<void> | void)[],
     automationStarted: 0,
     automationCompleted: 0,
     /** whatsapp_config.mirror_inbound_media for the matched row (#466). */
     mirrorInboundMedia: true as boolean | undefined,
+    /** When true, phone_number_id lookups match no config (drops). */
+    configLookupMiss: false,
     /** Objects the inbound-media mirror pushed into chat-media. */
     storageUploads: [] as {
       bucket: string
@@ -51,17 +60,21 @@ vi.mock('@supabase/supabase-js', () => ({
           return {
             select: () => ({
               eq: () =>
-                Promise.resolve({
-                  data: [
-                    {
-                      account_id: 'acc-1',
-                      user_id: 'user-1',
-                      access_token: 'enc',
-                      mirror_inbound_media: h.state.mirrorInboundMedia,
-                    },
-                  ],
-                  error: null,
-                }),
+                Promise.resolve(
+                  h.state.configLookupMiss
+                    ? { data: [], error: null }
+                    : {
+                        data: [
+                          {
+                            account_id: 'acc-1',
+                            user_id: 'user-1',
+                            access_token: 'enc',
+                            mirror_inbound_media: h.state.mirrorInboundMedia,
+                          },
+                        ],
+                        error: null,
+                      },
+                ),
             }),
           }
         case 'conversations':
@@ -137,6 +150,27 @@ vi.mock('@supabase/supabase-js', () => ({
                   }),
               }
             },
+          }
+        case 'whatsapp_calls':
+          return {
+            upsert: (row: Record<string, unknown>, options: unknown) => {
+              h.state.callRowUpserts.push({ row, options })
+              return Promise.resolve({ data: null, error: null })
+            },
+            update: (patch: Record<string, unknown>) => ({
+              eq: (col: string, val: unknown) => {
+                h.state.callRowUpdates.push({ patch, col, val })
+                return Promise.resolve({ data: null, error: null })
+              },
+            }),
+          }
+        case 'whatsapp_webhook_logs':
+          // logWebhookEvent inserts; retention prunes with delete().lt().
+          return {
+            insert: () => Promise.resolve({ data: null, error: null }),
+            delete: () => ({
+              lt: () => Promise.resolve({ data: null, error: null }),
+            }),
           }
         default:
           throw new Error(`unexpected table: ${table}`)
@@ -259,11 +293,14 @@ beforeEach(() => {
   h.state.replyContextParent = null
   h.state.conversation = { id: 'conv-1', unread_count: 0, account_id: 'acc-1' }
   h.state.upsertCalls = []
+  h.state.callRowUpserts = []
+  h.state.callRowUpdates = []
   h.state.rpcCalls = []
   h.state.afterCallbacks = []
   h.state.automationStarted = 0
   h.state.automationCompleted = 0
   h.state.mirrorInboundMedia = true
+  h.state.configLookupMiss = false
   h.state.storageUploads = []
   h.state.storageUploadError = null
   mockGetMediaUrl.mockResolvedValue({
@@ -639,5 +676,247 @@ describe('inbound webhook: WhatsApp Form submissions (nfm_reply)', () => {
     await runWebhook(FORM_REPLY)
     expect(h.recordFlowSubmission).not.toHaveBeenCalled()
     expect(h.runAutomationsForTrigger).not.toHaveBeenCalled()
+  })
+})
+
+// ============================================================
+// WhatsApp calls (migration 052)
+// ============================================================
+
+const CALL_ID = 'wacid.C1'
+
+function callsRequest(value: Record<string, unknown>) {
+  const body = {
+    entry: [
+      {
+        changes: [{ field: 'calls', value }],
+      },
+    ],
+  }
+  return {
+    text: async () => JSON.stringify(body),
+    headers: { get: () => 'sha256=stub' },
+  } as unknown as Request
+}
+
+async function runCallsWebhook(value: Record<string, unknown>) {
+  const res = await POST(callsRequest(value))
+  for (const cb of h.state.afterCallbacks) await cb()
+  return res
+}
+
+const CALL_VALUE_BASE = {
+  metadata: { phone_number_id: 'pn-1' },
+  contacts: [{ wa_id: '15551230000', profile: { name: 'Ada' } }],
+}
+
+describe('inbound webhook: WhatsApp calls (migration 052)', () => {
+  it('a connect event records the call row and projects no message', async () => {
+    await runCallsWebhook({
+      ...CALL_VALUE_BASE,
+      calls: [
+        {
+          id: CALL_ID,
+          event: 'connect',
+          from: '15551230000',
+          to: '16315553601',
+          timestamp: '1700000000',
+          session: { sdp_type: 'offer', sdp: '<<SDP>>' },
+        },
+      ],
+    })
+
+    // Canonical row written, contact + conversation resolved.
+    expect(h.state.callRowUpserts).toHaveLength(1)
+    expect(h.state.callRowUpserts[0].options).toMatchObject({
+      onConflict: 'call_id',
+    })
+    expect(h.state.callRowUpserts[0].row).toMatchObject({
+      account_id: 'acc-1',
+      call_id: CALL_ID,
+      direction: 'USER_INITIATED',
+      contact_id: 'contact-1',
+      conversation_id: 'conv-1',
+      status: null,
+      duration_seconds: null,
+    })
+
+    // The timeline projection waits for terminate.
+    expect(h.state.upsertCalls).toHaveLength(0)
+    expect(h.state.rpcCalls).toHaveLength(0)
+  })
+
+  it('a terminate event finalizes the call and projects a timeline message', async () => {
+    await runCallsWebhook({
+      ...CALL_VALUE_BASE,
+      calls: [
+        {
+          id: CALL_ID,
+          event: 'terminate',
+          direction: 'USER_INITIATED',
+          from: '15551230000',
+          to: '16315553601',
+          timestamp: '1700000060',
+          status: ['Failed', 'Completed'],
+          start_time: '1700000000',
+          end_time: '1700000060',
+          duration: 60,
+        },
+      ],
+    })
+
+    // Final status = LAST element of the status history array.
+    expect(h.state.callRowUpserts).toHaveLength(1)
+    expect(h.state.callRowUpserts[0].row).toMatchObject({
+      call_id: CALL_ID,
+      direction: 'USER_INITIATED',
+      status: 'Completed',
+      duration_seconds: 60,
+      start_time: '2023-11-14T22:13:20.000Z',
+      end_time: '2023-11-14T22:14:20.000Z',
+    })
+
+    // Projection message keyed by the call id, summarised.
+    expect(h.state.upsertCalls).toHaveLength(1)
+    expect(h.state.upsertCalls[0].options).toMatchObject({
+      onConflict: 'conversation_id,message_id',
+      ignoreDuplicates: true,
+    })
+    expect(h.state.upsertCalls[0].row).toMatchObject({
+      conversation_id: 'conv-1',
+      sender_type: 'customer',
+      content_type: 'call',
+      content_text: 'Call (1:00)',
+      message_id: CALL_ID,
+    })
+
+    // Customer activity: unread bump + re-open, like an inbound message.
+    expect(h.state.rpcCalls).toHaveLength(1)
+    expect(h.state.rpcCalls[0]).toMatchObject({
+      name: 'bump_conversation_on_inbound',
+      args: {
+        p_conversation_id: 'conv-1',
+        p_last_message_text: 'Call (1:00)',
+      },
+    })
+
+    // Public webhook fan-out.
+    const endedCalls = h.dispatchWebhookEvent.mock.calls.filter(
+      (c) => c[2] === 'call.ended',
+    )
+    expect(endedCalls).toHaveLength(1)
+    expect(endedCalls[0][3]).toMatchObject({
+      whatsapp_call_id: CALL_ID,
+      direction: 'USER_INITIATED',
+      status: 'Completed',
+      duration_seconds: 60,
+      conversation_id: 'conv-1',
+      contact_id: 'contact-1',
+    })
+  })
+
+  it('a missed user-initiated call summarises as Missed call without a bump-less business send', async () => {
+    await runCallsWebhook({
+      ...CALL_VALUE_BASE,
+      calls: [
+        {
+          id: CALL_ID,
+          event: 'terminate',
+          from: '15551230000',
+          to: '16315553601',
+          timestamp: '1700000030',
+          status: ['Failed'],
+        },
+      ],
+    })
+
+    expect(h.state.upsertCalls[0].row).toMatchObject({
+      sender_type: 'customer',
+      content_type: 'call',
+      content_text: 'Missed call',
+    })
+    expect(h.state.callRowUpserts[0].row).toMatchObject({ status: 'Failed' })
+  })
+
+  it('a business-initiated call projects as an agent row and skips the unread bump', async () => {
+    await runCallsWebhook({
+      ...CALL_VALUE_BASE,
+      calls: [
+        {
+          id: CALL_ID,
+          event: 'terminate',
+          direction: 'BUSINESS_INITIATED',
+          to: '15551230000',
+          timestamp: '1700000060',
+          status: 'Completed',
+          duration: 120,
+        },
+      ],
+    })
+
+    expect(h.state.upsertCalls[0].row).toMatchObject({
+      sender_type: 'agent',
+      content_type: 'call',
+      content_text: 'Call (2:00)',
+    })
+    expect(h.state.rpcCalls).toHaveLength(0)
+  })
+
+  it('a replayed terminate projection does not bump or fan out again', async () => {
+    h.state.messageUpsertResult = []
+    await runCallsWebhook({
+      ...CALL_VALUE_BASE,
+      calls: [
+        {
+          id: CALL_ID,
+          event: 'terminate',
+          direction: 'USER_INITIATED',
+          timestamp: '1700000060',
+          status: 'Completed',
+          duration: 60,
+        },
+      ],
+    })
+
+    expect(h.state.rpcCalls).toHaveLength(0)
+    const endedCalls = h.dispatchWebhookEvent.mock.calls.filter(
+      (c) => c[2] === 'call.ended',
+    )
+    expect(endedCalls).toHaveLength(0)
+  })
+
+  it('call status webhooks update the call row and never touch the message ladder', async () => {
+    await runCallsWebhook({
+      metadata: { phone_number_id: 'pn-1' },
+      statuses: [
+        {
+          id: CALL_ID,
+          type: 'call',
+          status: 'RINGING',
+          timestamp: '1700000010',
+          recipient_id: '15551230000',
+        },
+      ],
+    })
+
+    expect(h.state.callRowUpdates).toHaveLength(1)
+    expect(h.state.callRowUpdates[0]).toMatchObject({
+      patch: { status: 'RINGING' },
+      col: 'call_id',
+      val: CALL_ID,
+    })
+  })
+
+  it('calls for an unknown phone number drop with a log', async () => {
+    h.state.configLookupMiss = true
+    await runCallsWebhook({
+      metadata: { phone_number_id: 'unknown-pn' },
+      contacts: [{ wa_id: '15551230000' }],
+      calls: [
+        { id: CALL_ID, event: 'connect', timestamp: '1700000000' },
+      ],
+    })
+
+    expect(h.state.callRowUpserts).toHaveLength(0)
   })
 })

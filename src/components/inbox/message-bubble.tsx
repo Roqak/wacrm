@@ -12,6 +12,8 @@ import {
   CornerDownLeft,
   Sparkles,
   ClipboardCheck,
+  PhoneIncoming,
+  PhoneOutgoing,
 } from "lucide-react";
 import { format } from "date-fns";
 import { ReplyQuote } from "./reply-quote";
@@ -184,6 +186,21 @@ function MessageContent({
         <div className="flex items-center gap-2 text-sm">
           <MapPin className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span>{message.content_text || t("locationShared")}</span>
+        </div>
+      );
+
+    case "call":
+      // A terminated WhatsApp call (migration 052). Customer rows point
+      // in, agent rows point out; `content_text` already carries the
+      // human summary ("Call (4:32)" / "Missed call").
+      return (
+        <div className="flex items-center gap-2 text-sm">
+          {message.sender_type === "agent" ? (
+            <PhoneOutgoing className="h-4 w-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <PhoneIncoming className="h-4 w-4 shrink-0 text-muted-foreground" />
+          )}
+          <span>{message.content_text}</span>
         </div>
       );
 

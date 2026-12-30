@@ -54,7 +54,7 @@ function supabaseAdmin() {
 async function logWebhookEvent(event: {
   account_id?: string | null
   phone_number_id?: string | null
-  event_type: 'message' | 'status' | 'template' | 'verification' | 'error'
+  event_type: 'message' | 'status' | 'template' | 'verification' | 'error' | 'call'
   outcome: 'processed' | 'ignored' | 'dropped' | 'error'
   summary?: string | null
   payload?: unknown
@@ -166,6 +166,41 @@ interface WhatsAppMessage {
   context?: { id: string }
 }
 
+/**
+ * One call in `value.calls` — the 'calls' webhook field (users must
+ * subscribe to it in the Meta App dashboard). Shapes per Meta docs:
+ *
+ *   event 'connect'   a call is starting. User-initiated calls carry a
+ *                     `session.sdp_type: 'offer'`; business-initiated
+ *                     ones answer ours with `sdp_type: 'answer'` — the
+ *                     only reliable direction discriminator when the
+ *                     event arrives without a `direction` field.
+ *   event 'terminate' the call ended. Carries the final `status`
+ *                     (string, or a history array like
+ *                     ["Failed","Completed"] — the LAST element is
+ *                     final), optional start/end UNIX timestamps and
+ *                     `duration` seconds.
+ */
+interface WhatsAppCall {
+  id: string
+  event: string
+  from?: string
+  to?: string
+  direction?: string
+  timestamp?: string
+  status?: string | string[]
+  duration?: number
+  start_time?: string
+  end_time?: string
+  session?: { sdp_type?: string; sdp?: string }
+}
+
+/**
+ * A `value.statuses` entry with `type: "call"` (business-initiated calls:
+ * RINGING / ACCEPTED / REJECTED) — see handleCallStatusUpdate. Ordinary
+ * message updates leave `type` off; see WhatsAppWebhookEntry.statuses.
+ */
+
 interface WhatsAppWebhookEntry {
   id: string
   changes: Array<{
@@ -182,10 +217,19 @@ interface WhatsAppWebhookEntry {
       messages?: WhatsAppMessage[]
       statuses?: Array<{
         id: string
+        /**
+         * Meta tags call-state webhooks with `type: "call"`
+         * (RINGING / ACCEPTED / REJECTED); ordinary message updates
+         * omit the field. The two live on the same `statuses` array
+         * and MUST be routed apart — call statuses have no message_id
+         * semantics and would corrupt the delivery-status ladder.
+         */
+        type?: string
         status: string
         timestamp: string
         recipient_id: string
       }>
+      calls?: WhatsAppCall[]
     }
     field: string
   }>
@@ -404,18 +448,52 @@ async function processChange(change: WhatsAppWebhookEntry['changes'][number]) {
 
   const value = change.value
 
-  // Handle status updates
+  // ------------------------------------------------------------
+  // Call events (the 'calls' webhook field). Route on SHAPE, not on
+  // `change.field` — Meta puts connect/terminate on field 'calls' but
+  // call STATUS events on the same envelope under `status.type`.
+  // ------------------------------------------------------------
+  if (value.calls) {
+    await handleCallsChange(value)
+    await logWebhookEvent({
+      phone_number_id: value.metadata?.phone_number_id ?? null,
+      event_type: 'call',
+      outcome: 'processed',
+      summary: `${value.calls.length} call event${
+        value.calls.length === 1 ? '' : 's'
+      } (${value.calls.map((c) => c.event ?? 'unknown').join(', ')})`,
+      payload: value,
+    })
+    return
+  }
+
+  // Handle status updates — call-state entries (type: "call", below)
+  // are pulled out first: they name a WhatsApp CALL id, not a message
+  // id, and letting them reach handleStatusUpdate would re-ladder the
+  // delivery-status ladder against a foreign key.
   if (value.statuses) {
-    for (const status of value.statuses) {
+    const callStatuses = value.statuses.filter((s) => s.type === 'call')
+    const messageStatuses = value.statuses.filter((s) => s.type !== 'call')
+
+    for (const callStatus of callStatuses) {
+      await handleCallStatusUpdate(callStatus)
+    }
+    for (const status of messageStatuses) {
       await handleStatusUpdate(status)
     }
     await logWebhookEvent({
       phone_number_id: value.metadata?.phone_number_id ?? null,
-      event_type: 'status',
+      event_type: messageStatuses.length > 0 ? 'status' : 'call',
       outcome: 'processed',
-      summary: `${value.statuses.length} delivery status update${
-        value.statuses.length === 1 ? '' : 's'
-      } (${value.statuses.map((s) => s.status).join(', ')})`,
+      summary:
+        `${messageStatuses.length} delivery status update${
+          messageStatuses.length === 1 ? '' : 's'
+        } (${messageStatuses.map((s) => s.status).join(', ')})` +
+        (callStatuses.length > 0
+          ? ` + ${callStatuses.length} call status (${callStatuses
+              .map((s) => s.status)
+              .join(', ')})`
+          : ''),
       payload: value,
     })
   }
@@ -646,6 +724,313 @@ async function handleStatusUpdate(status: {
         }
       )
     }
+  }
+}
+
+// ============================================================
+// WhatsApp calls (the 'calls' webhook field — migration 052).
+//
+// wacrm records calls; it does not host call media. Accepting or
+// placing a call needs a WebRTC media stack with an SDP connection
+// (developers.facebook.com/docs/whatsapp/cloud-api/calling), which is
+// beyond this route's job. So:
+//
+//   connect   → a canonical whatsapp_calls row (later events update it).
+//   terminate → same row finalized (status/start/end/duration) PLUS a
+//               projection row in `messages` (content_type 'call',
+//               message_id = the call id) so the inbox timeline, the
+//               /api/v1 conversation feed and MCP list_messages all
+//               show the call with no changes of their own.
+//
+// Call STATE webhooks (value.statuses entries with type: "call",
+// RINGING / ACCEPTED / REJECTED for business-initiated calls) are
+// routed here from processChange so they never touch the message
+// delivery ladder.
+// ============================================================
+
+/** Final status of a terminate payload: `"Completed"` or the LAST
+ *  element of a status history array like ["Failed","Completed"]. */
+function callFinalStatus(status: WhatsAppCall['status']): string | null {
+  if (!status) return null
+  if (Array.isArray(status)) return status[status.length - 1] ?? null
+  return status
+}
+
+/** `duration` seconds → a compact human summary. */
+function formatCallDuration(duration: number | undefined): string | null {
+  if (!duration || duration <= 0) return null
+  const hours = Math.floor(duration / 3600)
+  const minutes = Math.floor((duration % 3600) / 60)
+  const seconds = duration % 60
+  const mm = String(minutes).padStart(2, '0')
+  const ss = String(seconds).padStart(2, '0')
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${minutes}:${ss}`
+}
+
+function unixToIso(unixSeconds: string | undefined): string | null {
+  if (!unixSeconds || !/^\d+$/.test(unixSeconds)) return null
+  return new Date(parseInt(unixSeconds, 10) * 1000).toISOString()
+}
+
+function callSummary(call: WhatsAppCall, direction: string): string {
+  const duration = formatCallDuration(call.duration)
+  const status = callFinalStatus(call.status)
+  if (status === 'Completed' || (duration && status !== 'Failed')) {
+    return `Call (${duration ?? 'completed'})`
+  }
+  return direction === 'USER_INITIATED'
+    ? 'Missed call' // the user rang, we never connect in wacrm
+    : `Call not completed${status ? ` (${status})` : ''}`
+}
+
+async function handleCallsChange(value: WhatsAppWebhookEntry['changes'][number]['value']) {
+  const phoneNumberId = value.metadata?.phone_number_id
+  if (!phoneNumberId) {
+    console.warn('[webhook] call change without metadata.phone_number_id')
+    return
+  }
+
+  // Same config lookup as the messages branch: 0 rows drop, ≥2 rows
+  // error — a config race (pre-unique-index row) must not double-count
+  // against whichever account won.
+  const { data: configRows, error: configError } = await supabaseAdmin()
+    .from('whatsapp_config')
+    .select('account_id, user_id')
+    .eq('phone_number_id', phoneNumberId)
+
+  if (configError || !configRows || configRows.length === 0) {
+    await logWebhookEvent({
+      phone_number_id: phoneNumberId,
+      event_type: 'call',
+      outcome: 'dropped',
+      summary: 'No config found for a calls-field event',
+      error: configError?.message ?? null,
+    })
+    return
+  }
+  if (configRows.length > 1) {
+    console.error(
+      '[webhook] duplicate whatsapp_config rows for phone_number_id:',
+      phoneNumberId
+    )
+    await logWebhookEvent({
+      phone_number_id: phoneNumberId,
+      event_type: 'call',
+      outcome: 'error',
+      summary: 'Multiple configs share this phone_number_id — call dropped',
+    })
+    return
+  }
+  const config = configRows[0]
+
+  for (let i = 0; i < value.calls!.length; i++) {
+    const call = value.calls![i]
+    if (!call.id || !call.event) continue
+
+    // `direction` arrives with terminate (and business-initiated
+    // connect); a user-initiated connect without it carries their SDP
+    // offer — the reliable discriminator. wa_id/contacts map 1:1 with
+    // calls like message envelopes do.
+    const direction =
+      call.direction ??
+      (call.session?.sdp_type === 'answer'
+        ? 'BUSINESS_INITIATED'
+        : 'USER_INITIATED')
+    const contactEnvelope = value.contacts?.[i] ?? value.contacts?.[0]
+
+    // Find-or-create the contact (username-adopted users without a
+    // phone cannot be keyed — findOrCreateContact handles the blank
+    // phone as a phone string, so skip those with a log).
+    const waPhone = contactEnvelope?.wa_id
+    let contactId: string | null = null
+    let conversation: { id: string; created?: boolean } | null = null
+    if (waPhone && call.id) {
+      const contactOutcome = await findOrCreateContact(
+        config.account_id,
+        config.user_id,
+        normalizePhone(waPhone),
+        contactEnvelope?.profile?.name ?? ''
+      )
+      if (contactOutcome) {
+        const contactRecord = contactOutcome.contact
+        contactId = contactRecord.id
+        const convResult = await findOrCreateConversation(
+          config.account_id,
+          config.user_id,
+          contactRecord.id
+        )
+        if (convResult) {
+          conversation = convResult.conversation
+          if (convResult.created) {
+            await dispatchWebhookEvent(
+              supabaseAdmin(),
+              config.account_id,
+              'conversation.created',
+              {
+                conversation_id: conversation!.id,
+                contact_id: contactId,
+              }
+            )
+          }
+        }
+      } else {
+        console.warn('[webhook] call contact could not be resolved:', waPhone)
+      }
+    } else {
+      console.warn('[webhook] call webhook without a resolvable phone — recording without contact')
+    }
+
+    // Canonical row. ON CONFLICT (call_id) DO UPDATE — terminate may
+    // arrive for a call whose connect was lost, and a redelivered
+    // terminate must not duplicate the row either.
+    await upsertWhatsAppCall(config.account_id, phoneNumberId, call, {
+      direction,
+      contactId,
+      conversationId: conversation?.id ?? null,
+    })
+
+    if (call.event === 'terminate' && conversation) {
+      const freshProjection = await projectCallMessage(
+        config,
+        call,
+        direction,
+        conversation
+      )
+      const finalStatus = callFinalStatus(call.status)
+
+      if (freshProjection) {
+        await dispatchWebhookEvent(
+          supabaseAdmin(),
+          config.account_id,
+          'call.ended',
+          {
+            whatsapp_call_id: call.id,
+            direction,
+            status: finalStatus,
+            duration_seconds: call.duration ?? null,
+            conversation_id: conversation!.id,
+            contact_id: contactId,
+          }
+        )
+      }
+    }
+  }
+}
+
+async function upsertWhatsAppCall(
+  accountId: string,
+  phoneNumberId: string,
+  call: WhatsAppCall,
+  resolve: {
+    direction: string
+    contactId: string | null
+    conversationId: string | null
+  }
+) {
+  const finalStatus = callFinalStatus(call.status)
+  const { error } = await supabaseAdmin()
+    .from('whatsapp_calls')
+    .upsert(
+      {
+        account_id: accountId,
+        phone_number_id: phoneNumberId,
+        call_id: call.id,
+        wa_id: null,
+        direction: resolve.direction,
+        status: finalStatus,
+        start_time: unixToIso(call.start_time),
+        end_time: unixToIso(call.end_time),
+        duration_seconds: call.duration ?? null,
+        contact_id: resolve.contactId,
+        conversation_id: resolve.conversationId,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'call_id' }
+    )
+  if (error) {
+    console.error('Error upserting whatsapp_calls row:', error)
+  }
+}
+
+/**
+ * The inbox timeline projection. Terminated calls become messages with
+ * content_type 'call' and message_id = the WhatsApp call id — already
+ * globally unique, so the same (conversation_id, message_id) idempotency
+ * anchor as every other message (migration 037) covers Meta redeliveries.
+ * `wa_id` rides in the call row; the message keeps just the summary.
+ */
+async function projectCallMessage(
+  config: { account_id: string; user_id: string },
+  call: WhatsAppCall,
+  direction: string,
+  conversation: { id: string; created?: boolean }
+) {
+  const userInitiated = direction === 'USER_INITIATED'
+  const summarize = callSummary(call, direction)
+
+  const { data: insertedRows, error: msgError } = await supabaseAdmin()
+    .from('messages')
+    .upsert(
+      {
+        conversation_id: conversation.id,
+        sender_type: userInitiated ? 'customer' : 'agent',
+        content_type: 'call',
+        content_text: summarize,
+        message_id: call.id,
+        status: 'delivered',
+        created_at: unixToIso(call.timestamp ?? call.end_time) ?? new Date().toISOString(),
+      },
+      { onConflict: 'conversation_id,message_id', ignoreDuplicates: true }
+    )
+    .select('id')
+
+  if (msgError) {
+    console.error('Error projecting call message:', msgError)
+    return false
+  }
+  // Replay: the projection row already exists — skip every fan-out.
+  if (!insertedRows || insertedRows.length === 0) {
+    console.info('[webhook] duplicate call projection ignored:', call.id)
+    return false
+  }
+
+  // A customer's (missed) call is still customer activity on the
+  // thread: bump unread + last-message DB-side exactly like an inbound
+  // message, and re-open the conversation. Business-initiated calls
+  // are our own action — no unread bump.
+  if (userInitiated) {
+    const { error: convError } = await supabaseAdmin().rpc(
+      'bump_conversation_on_inbound',
+      {
+        p_conversation_id: conversation.id,
+        p_last_message_text: summarize,
+      }
+    )
+    if (convError) {
+      console.error('Error bumping conversation for call:', convError)
+    }
+    await reopenClosedConversation(supabaseAdmin(), conversation)
+  }
+
+  return true
+}
+
+/** Business-initiated call state (RINGING / ACCEPTED / REJECTED). The
+ *  `call_id` is globally unique, so the update is account-safe as-is;
+ *  0 rows means the event predates our record (or belongs to a call
+ *  started by an external integration) — the change-level log covers
+ *  observability, nothing to fan out. */
+async function handleCallStatusUpdate(status: {
+  id: string
+  status: string
+}) {
+  if (!status.id) return
+  const { error } = await supabaseAdmin()
+    .from('whatsapp_calls')
+    .update({ status: status.status, updated_at: new Date().toISOString() })
+    .eq('call_id', status.id)
+  if (error) {
+    console.error('Error updating call status:', error)
   }
 }
 

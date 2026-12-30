@@ -261,7 +261,14 @@ export type ContentType =
   | 'location'
   | 'template'
   /** Customer tapped a reply button or list row on a message we sent. */
-  | 'interactive';
+  | 'interactive'
+  /**
+   * A terminated WhatsApp voice/video call (migration 052): the
+   * webhook projects it into the timeline. `content_text` carries
+   * the human summary ("Call (4:32)", "Missed call"); full metadata
+   * lives in `whatsapp_calls`, keyed by the same id as `message_id`.
+   */
+  | 'call';
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
 export interface Message {
