@@ -6,7 +6,12 @@ import { mirrorInboundMedia } from '@/lib/whatsapp/mirror-inbound-media'
 import { normalizePhone } from '@/lib/whatsapp/phone-utils'
 import { findExistingContact, isUniqueViolation } from '@/lib/contacts/dedupe'
 import { reopenClosedConversation } from '@/lib/conversations/reopen'
-import { verifyWebhookSignature } from '@/lib/whatsapp/webhook-signature'
+import {
+  matchWebhookSignature,
+  signerMayActFor,
+  type AccountAppSecret,
+  type WebhookSigner,
+} from '@/lib/whatsapp/webhook-signature'
 import { runAutomationsForTrigger } from '@/lib/automations/engine'
 import { claimFirstInboundMessage } from '@/lib/conversations/first-inbound'
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
@@ -87,22 +92,21 @@ async function logWebhookEvent(event: {
 // and secrets rotate through the settings UI, so nothing is cached.
 // Decrypt failures (wrong ENCRYPTION_KEY after a rotation) skip the
 // row rather than rejecting legit traffic from other secrets.
-async function collectAccountAppSecrets(): Promise<string[]> {
+async function collectAccountAppSecrets(): Promise<AccountAppSecret[]> {
   const { data, error } = await supabaseAdmin()
     .from('whatsapp_config')
-    .select('meta_app_secret')
+    .select('account_id, meta_app_secret')
 
   if (error) {
     console.error('[webhook] failed to load per-account app secrets:', error)
     return []
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const secrets: string[] = []
-  for (const row of (data ?? []) as Array<{ meta_app_secret: string | null }>) {
+  const secrets: AccountAppSecret[] = []
+  for (const row of (data ?? []) as Array<{ account_id: string; meta_app_secret: string | null }>) {
     if (!row?.meta_app_secret) continue
     try {
-      secrets.push(decrypt(row.meta_app_secret))
+      secrets.push({ accountId: row.account_id, secret: decrypt(row.meta_app_secret) })
     } catch {
       console.warn('[webhook] a meta_app_secret could not be decrypted — skipping it')
     }
@@ -349,7 +353,8 @@ export async function POST(request: Request) {
   const signature = request.headers.get('x-hub-signature-256')
 
   const accountSecrets = await collectAccountAppSecrets()
-  if (!verifyWebhookSignature(rawBody, signature, accountSecrets)) {
+  const signer = matchWebhookSignature(rawBody, signature, accountSecrets)
+  if (!signer) {
     // 401 (not 200) — we want Meta's delivery dashboard to show failures
     // loudly if a misconfiguration causes signatures to stop matching,
     // rather than silently eating events.
@@ -391,7 +396,7 @@ export async function POST(request: Request) {
   // maxDuration).
   after(async () => {
     try {
-      await processWebhook(body)
+      await processWebhook(body, signer)
     } catch (error) {
       console.error('Error processing webhook:', error)
     }
@@ -400,7 +405,10 @@ export async function POST(request: Request) {
   return NextResponse.json({ status: 'received' }, { status: 200 })
 }
 
-async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
+async function processWebhook(
+  body: { entry?: WhatsAppWebhookEntry[] },
+  signer: WebhookSigner,
+) {
   if (!body.entry) return
 
   for (const entry of body.entry) {
@@ -409,7 +417,7 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
       // the outcome — a row the panel shows is the contract, and the
       // catch-all below must still record if a branch throws.
       try {
-        await processChange(change, entry.id)
+        await processChange(change, entry.id, signer)
       } catch (error) {
         console.error('Error processing webhook change:', error)
         await logWebhookEvent({
@@ -441,6 +449,10 @@ async function processChange(
   // `entry.id` — the WABA id for template events. Template updates are
   // scoped to the accounts connected to it (ported from upstream 9468def).
   entryId?: string,
+  // Who signed the delivery. A change is only applied to an account the
+  // signer may act for: the deployment's own app, or that account's own
+  // app secret — never another account's (see signerMayActFor).
+  signer: WebhookSigner = { env: true, accountIds: new Set() },
 ) {
   // Template-lifecycle events (status / quality / components
   // updates from Meta) come in on a different change.field and
@@ -449,7 +461,12 @@ async function processChange(
   // don't try to read message-shaped fields off a template event.
   if (isTemplateWebhookField(change.field)) {
     await handleTemplateWebhookChange(
-      { field: change.field, value: change.value as unknown, wabaId: entryId },
+      {
+        field: change.field,
+        value: change.value as unknown,
+        wabaId: entryId,
+        mayActFor: (accountId) => signerMayActFor(signer, accountId),
+      },
       supabaseAdmin(),
     )
     await logWebhookEvent({
@@ -462,6 +479,27 @@ async function processChange(
   }
 
   const value = change.value
+
+  // Bind the delivery to the tenant that owns the receiving number.
+  const changePhoneNumberId = value?.metadata?.phone_number_id
+  if (changePhoneNumberId && !signer.env) {
+    const owner = await resolveAccountForPhoneNumber(changePhoneNumberId)
+    if (owner && !signerMayActFor(signer, owner)) {
+      console.warn(
+        '[webhook] delivery signed by another account\'s app secret — dropped for phone_number_id',
+        changePhoneNumberId,
+      )
+      await logWebhookEvent({
+        account_id: owner,
+        phone_number_id: changePhoneNumberId,
+        event_type: 'error',
+        outcome: 'dropped',
+        summary: "Rejected a delivery signed by a different account's app secret",
+        error: 'signer-account-mismatch',
+      })
+      return
+    }
+  }
 
   // ------------------------------------------------------------
   // Call events (the 'calls' webhook field). Route on SHAPE, not on

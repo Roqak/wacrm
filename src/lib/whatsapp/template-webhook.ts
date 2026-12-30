@@ -70,6 +70,8 @@ export interface TemplateWebhookChange {
   value: unknown
   /** `entry.id` of the webhook — the WABA the event belongs to. */
   wabaId?: string
+  /** Whether the delivery's signer may change this account's data. */
+  mayActFor?: (accountId: string) => boolean
 }
 
 /**
@@ -100,7 +102,9 @@ export async function handleTemplateWebhookChange(
   // touched (ported from upstream 9468def). meta_template_id alone is
   // not a tenant boundary: an event whose WABA matches no account
   // changes nothing.
-  const accountIds = await accountsForWaba(change.wabaId, supabase)
+  const accountIds = (await accountsForWaba(change.wabaId, supabase)).filter(
+    (id) => !change.mayActFor || change.mayActFor(id),
+  )
   if (accountIds.length === 0) {
     console.warn(
       `[template-webhook] ${change.field} for WABA ${change.wabaId ?? 'unknown'} matches no connected account — ignored.`,

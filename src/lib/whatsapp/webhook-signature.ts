@@ -63,3 +63,54 @@ export function verifyWebhookSignature(
   if (!signatureHeader.startsWith('sha256=')) return false
   return secrets.some((s) => matchesSecret(rawBody, signatureHeader, s))
 }
+/** A per-account app secret and the account it belongs to. */
+export interface AccountAppSecret {
+  accountId: string
+  secret: string
+}
+
+/**
+ * WHO signed a delivery. `env` — the deployment's own app
+ * (`META_APP_SECRET`); `accountIds` — the accounts whose own app secret
+ * verifies the bytes (normally zero or one).
+ */
+export interface WebhookSigner {
+  env: boolean
+  accountIds: ReadonlySet<string>
+}
+
+/**
+ * Like `verifyWebhookSignature`, but says which secret(s) matched, or
+ * null when none did. The route uses this to bind each change to its
+ * tenant: any account admin can save an app secret, so "signed by SOME
+ * known secret" is not enough — a change for account X is only trusted
+ * when signed by the deployment's own app or by X's own app
+ * (`signerMayActFor`).
+ */
+export function matchWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | null,
+  accountSecrets: readonly AccountAppSecret[] = [],
+): WebhookSigner | null {
+  const envSecret = process.env.META_APP_SECRET
+  if (!envSecret && accountSecrets.length === 0) {
+    console.error(
+      '[webhook] no Meta App Secret is configured (neither META_APP_SECRET nor any account secret) — rejecting request.'
+    )
+    return null
+  }
+  if (!signatureHeader || !signatureHeader.startsWith('sha256=')) return null
+
+  const env = !!envSecret && matchesSecret(rawBody, signatureHeader, envSecret)
+  const accountIds = new Set<string>()
+  for (const { accountId, secret } of accountSecrets) {
+    if (secret && matchesSecret(rawBody, signatureHeader, secret)) accountIds.add(accountId)
+  }
+  if (!env && accountIds.size === 0) return null
+  return { env, accountIds }
+}
+
+/** Whether a delivery from `signer` may change account `accountId`'s data. */
+export function signerMayActFor(signer: WebhookSigner, accountId: string): boolean {
+  return signer.env || signer.accountIds.has(accountId)
+}

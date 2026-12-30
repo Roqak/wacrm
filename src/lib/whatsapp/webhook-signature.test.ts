@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { verifyWebhookSignature } from "./webhook-signature";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  matchWebhookSignature,
+  signerMayActFor,
+  verifyWebhookSignature,
+} from "./webhook-signature";
 
 const SECRET = process.env.META_APP_SECRET!;
 
@@ -122,3 +126,39 @@ describe("verifyWebhookSignature", () => {
     });
   });
 });
+describe('matchWebhookSignature / signerMayActFor (multi-business binding)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+  const body = '{"entry":[]}'
+  const sign = (secret: string) =>
+    'sha256=' + crypto.createHmac('sha256', secret).update(body).digest('hex')
+
+  it('names the account whose own secret signed the delivery', () => {
+    vi.stubEnv('META_APP_SECRET', 'env-secret')
+    const signer = matchWebhookSignature(body, sign('acct-a-secret'), [
+      { accountId: 'A', secret: 'acct-a-secret' },
+      { accountId: 'B', secret: 'acct-b-secret' },
+    ])
+    expect(signer).not.toBeNull()
+    expect(signer!.env).toBe(false)
+    expect(signerMayActFor(signer!, 'A')).toBe(true)
+    // The crux: A's secret must not let A act for B.
+    expect(signerMayActFor(signer!, 'B')).toBe(false)
+  })
+
+  it("the deployment's own app may act for every account", () => {
+    vi.stubEnv('META_APP_SECRET', 'env-secret')
+    const signer = matchWebhookSignature(body, sign('env-secret'), [
+      { accountId: 'A', secret: 'acct-a-secret' },
+    ])
+    expect(signer!.env).toBe(true)
+    expect(signerMayActFor(signer!, 'B')).toBe(true)
+  })
+
+  it('returns null when nothing matches', () => {
+    vi.stubEnv('META_APP_SECRET', 'env-secret')
+    expect(matchWebhookSignature(body, sign('wrong'), [{ accountId: 'A', secret: 'x' }])).toBeNull()
+    expect(matchWebhookSignature(body, null, [])).toBeNull()
+  })
+})

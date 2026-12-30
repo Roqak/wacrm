@@ -20,6 +20,11 @@ const h = vi.hoisted(() => ({
     upsertCalls: [] as { row: Record<string, unknown>; options: unknown }[],
     /** whatsapp_calls upsert + update chains (migration 052). */
     callRowUpserts: [] as { row: Record<string, unknown>; options: unknown }[],
+    /** Who signed the delivery (see matchWebhookSignature). */
+    signer: { env: true, accountIds: new Set<string>() } as {
+      env: boolean
+      accountIds: Set<string>
+    } | null,
     /** Account filter used by the status webhook's broadcast lookup. */
     recipientScopes: [] as { col: string; val: unknown }[],
     callRowUpdates: [] as {
@@ -226,9 +231,14 @@ vi.mock('@/lib/contacts/dedupe', () => ({
   })),
   isUniqueViolation: () => false,
 }))
-vi.mock('@/lib/whatsapp/webhook-signature', () => ({
-  verifyWebhookSignature: () => true,
-}))
+vi.mock('@/lib/whatsapp/webhook-signature', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/whatsapp/webhook-signature')>()
+  return {
+    ...actual,
+    // Signed by the deployment's own app unless a test says otherwise.
+    matchWebhookSignature: () => h.state.signer,
+  }
+})
 vi.mock('@/lib/whatsapp/template-webhook', () => ({
   isTemplateWebhookField: () => false,
   handleTemplateWebhookChange: vi.fn(),
@@ -313,6 +323,7 @@ beforeEach(() => {
   h.state.replyContextParent = null
   h.state.conversation = { id: 'conv-1', unread_count: 0, account_id: 'acc-1' }
   h.state.upsertCalls = []
+  h.state.signer = { env: true, accountIds: new Set<string>() }
   h.state.callRowUpserts = []
   h.state.callRowUpdates = []
   h.state.rpcCalls = []
@@ -985,5 +996,30 @@ describe('message status webhooks: account-scoped (ported GHSA fix)', () => {
       'acc-1',
       expect.objectContaining({ wamid: 'wamid.status-1', status: 'read' }),
     )
+  })
+})
+
+describe('webhook signer binding (multi-business)', () => {
+  it("drops a delivery signed only by ANOTHER account's app secret", async () => {
+    // acc-1 owns pn-1 (config mock); the signature matched acc-evil's secret.
+    h.state.signer = { env: false, accountIds: new Set(['acc-evil']) }
+    await runWebhook(TEXT_MESSAGE)
+    expect(h.state.upsertCalls).toHaveLength(0)
+    expect(h.state.rpcCalls).toHaveLength(0)
+  })
+
+  it("accepts a delivery signed by the owning account's own app secret", async () => {
+    h.state.signer = { env: false, accountIds: new Set(['acc-1']) }
+    await runWebhook(TEXT_MESSAGE)
+    expect(h.state.upsertCalls).toHaveLength(1)
+  })
+
+  it('rejects an unsigned / unverifiable delivery with 401', async () => {
+    h.state.signer = null
+    const res = (await POST(
+      callsRequest({ metadata: { phone_number_id: 'pn-1' }, calls: [] }),
+    )) as unknown as { init?: { status?: number } }
+    expect(res.init?.status).toBe(401)
+    expect(h.state.afterCallbacks).toHaveLength(0)
   })
 })
