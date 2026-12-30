@@ -1850,6 +1850,17 @@
         "digital": "디지털",
         "gentle": "부드럽게",
         "silent": "무음"
+      },
+      "uploadRingtone": "직접 업로드",
+      "replaceRingtone": "파일 교체",
+      "removeRingtone": "삭제",
+      "uploadRingtoneHint": "MP3, WAV, OGG 또는 M4A, 최대 {max}MB. 이 브라우저에만 저장됩니다.",
+      "ringtoneUploadError": {
+        "type": "오디오 파일이 아닙니다. MP3, WAV, OGG 또는 M4A 파일을 선택하세요.",
+        "size": "파일이 너무 큽니다. 최대 {max}MB입니다.",
+        "empty": "빈 파일입니다.",
+        "decode": "이 브라우저에서 재생할 수 없는 파일입니다. MP3 또는 WAV를 사용해 보세요.",
+        "storage": "이 브라우저에 파일을 저장하지 못했습니다. 시크릿 모드에서는 저장이 차단될 수 있습니다."
       }
     },
     "branding": {

@@ -11,11 +11,14 @@
 // ============================================================
 
 import { getAudioContext } from './notification-sound'
+import { playCustomRingtone } from './custom-ringtone'
 
 export const RINGTONE_STORAGE_KEY = 'wacrm.callRingtone'
 
+/** Built-in choices, in the order the picker shows them. */
 export const RINGTONE_IDS = ['classic', 'phone', 'marimba', 'digital', 'gentle', 'silent'] as const
-export type RingtoneId = (typeof RINGTONE_IDS)[number]
+/** `custom` is a file the user uploaded to this browser (custom-ringtone.ts). */
+export type RingtoneId = (typeof RINGTONE_IDS)[number] | 'custom'
 
 export const DEFAULT_RINGTONE: RingtoneId = 'classic'
 
@@ -34,7 +37,7 @@ interface Ringtone {
   intervalMs: number
 }
 
-const RINGTONES: Record<Exclude<RingtoneId, 'silent'>, Ringtone> = {
+const RINGTONES: Record<Exclude<RingtoneId, 'silent' | 'custom'>, Ringtone> = {
   // The original sound: the message chime's rising fourth, repeated.
   classic: {
     notes: [
@@ -85,7 +88,10 @@ const RINGTONES: Record<Exclude<RingtoneId, 'silent'>, Ringtone> = {
 }
 
 export function isRingtoneId(value: unknown): value is RingtoneId {
-  return typeof value === 'string' && (RINGTONE_IDS as readonly string[]).includes(value)
+  return (
+    typeof value === 'string' &&
+    (value === 'custom' || (RINGTONE_IDS as readonly string[]).includes(value))
+  )
 }
 
 /** Stored value → ringtone, falling back to the default for anything unknown. */
@@ -103,8 +109,9 @@ export function currentRingtone(): RingtoneId {
   }
 }
 
+/** Repeat interval for a built-in tone; 0 for silent and for a custom file (it loops itself). */
 export function ringtoneIntervalMs(id: RingtoneId): number {
-  return id === 'silent' ? 0 : RINGTONES[id].intervalMs
+  return id === 'silent' || id === 'custom' ? 0 : RINGTONES[id].intervalMs
 }
 
 // Scale by waveform so every ringtone sounds about as loud as the
@@ -119,7 +126,7 @@ const TYPE_GAIN: Record<OscillatorType, number> = {
 
 /** Play one cycle of a ringtone. A no-op until audio is unlocked. */
 export function playRingtone(id: RingtoneId, volume = 0.25): void {
-  if (id === 'silent') return
+  if (id === 'silent' || id === 'custom') return
   const ctx = getAudioContext()
   if (!ctx || ctx.state !== 'running') return
 
@@ -150,12 +157,33 @@ export function playRingtone(id: RingtoneId, volume = 0.25): void {
 /**
  * Ring until the returned stop function is called. Reads the device
  * preference when ringing starts, so a change in Settings applies to
- * the next call without a reload.
+ * the next call without a reload. A custom file that is missing or
+ * can't be decoded falls back to the default tone rather than silence.
  */
 export function startRinging(volume = 0.25): () => void {
   const id = currentRingtone()
   if (id === 'silent') return () => {}
+  if (id === 'custom') return startCustomRinging(volume)
+  return startBuiltIn(id, volume)
+}
+
+function startBuiltIn(id: RingtoneId, volume: number): () => void {
   playRingtone(id, volume)
   const timer = setInterval(() => playRingtone(id, volume), ringtoneIntervalMs(id))
   return () => clearInterval(timer)
+}
+
+function startCustomRinging(volume: number): () => void {
+  let stop: (() => void) | null = null
+  let cancelled = false
+  void playCustomRingtone({ loop: true, volume }).then((stopCustom) => {
+    const next = stopCustom ?? startBuiltIn(DEFAULT_RINGTONE, volume)
+    // Ringing may have ended while the file loaded.
+    if (cancelled) next()
+    else stop = next
+  })
+  return () => {
+    cancelled = true
+    stop?.()
+  }
 }

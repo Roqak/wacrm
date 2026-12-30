@@ -16,6 +16,11 @@ and polish.
 Marimba, Digital, Gentle, or Silent. Picking one plays it. The choice is
 saved per device, like the message sound, and applies to the next call
 without a reload.
+You can also **upload your own** ringtone (MP3, WAV, OGG or M4A, up to
+5 MB). The file stays in that browser (IndexedDB) and is never sent to
+the server. It loops while a call rings and is volume-levelled to match
+the built-in tones. If the file is removed or can't be played, ringing
+falls back to Classic.
 
 **Security fixes ported from upstream.** A batch of upstream security
 fixes, adapted to multi-business membership (`account_members`).

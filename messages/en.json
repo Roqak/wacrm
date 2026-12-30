@@ -1850,6 +1850,17 @@
         "digital": "Digital",
         "gentle": "Gentle",
         "silent": "Silent"
+      },
+      "uploadRingtone": "Upload your own",
+      "replaceRingtone": "Replace file",
+      "removeRingtone": "Remove",
+      "uploadRingtoneHint": "MP3, WAV, OGG or M4A, up to {max} MB. Stays in this browser.",
+      "ringtoneUploadError": {
+        "type": "That file isn't audio. Choose an MP3, WAV, OGG or M4A file.",
+        "size": "That file is too big. The limit is {max} MB.",
+        "empty": "That file is empty.",
+        "decode": "This browser can't play that file. Try an MP3 or WAV.",
+        "storage": "Couldn't save the file in this browser. Private browsing can block storage."
       }
     },
     "branding": {
