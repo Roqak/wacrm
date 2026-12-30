@@ -1,10 +1,22 @@
 "use client";
 
-import { Bell, Check, Moon, Palette, Play, SunMoon, Sun } from "lucide-react";
+import {
+  Bell,
+  Check,
+  Moon,
+  Palette,
+  PhoneIncoming,
+  Play,
+  SunMoon,
+  Sun,
+  VolumeX,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useMessageSound } from "@/hooks/use-message-sound";
+import { useRingtone } from "@/hooks/use-ringtone";
+import { RINGTONE_IDS } from "@/lib/ringtones";
 import { useTheme } from "@/hooks/use-theme";
 import { MODES, THEMES, type Mode, type ThemeId } from "@/lib/themes";
 import { cn } from "@/lib/utils";
@@ -14,7 +26,7 @@ import { BrandingCard } from "./branding-card";
 
 /**
  * Appearance panel — light/dark mode, accent colour, the
- * inbound-message sound, and branding.
+ * inbound-message sound, the call ringtone, and branding.
  *
  * The first three are device-scoped and save themselves the moment
  * they change: there's no Save button because there's nothing to roll
@@ -31,6 +43,7 @@ import { BrandingCard } from "./branding-card";
 export function AppearancePanel() {
   const { theme, setTheme, mode, setMode } = useTheme();
   const sound = useMessageSound();
+  const ringtone = useRingtone();
   const t = useTranslations("Settings.appearance");
 
   return (
@@ -118,6 +131,53 @@ export function AppearancePanel() {
               onCheckedChange={sound.setEnabled}
               aria-label={t("messageSound")}
             />
+          </div>
+        </div>
+
+        <div className="max-w-2xl rounded-lg border border-border bg-card p-4">
+          <p className="flex items-center gap-2 text-sm font-medium text-foreground">
+            <PhoneIncoming className="size-4 text-muted-foreground" />
+            {t("callRingtone")}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {t("callRingtoneDesc")}
+          </p>
+          {/* Picking a ringtone plays it, so you hear each choice as
+              you go — the click is also the gesture that unlocks audio. */}
+          <div
+            role="radiogroup"
+            aria-label={t("callRingtone")}
+            className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3"
+          >
+            {RINGTONE_IDS.map((id) => {
+              const isActive = id === ringtone.ringtone;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isActive}
+                  onClick={() => ringtone.choose(id)}
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors",
+                    isActive
+                      ? "border-primary/60 bg-primary/5 ring-2 ring-primary/40"
+                      : "border-border hover:bg-muted/40",
+                  )}
+                >
+                  <span className="truncate font-medium text-foreground">
+                    {t(`ringtones.${id}`)}
+                  </span>
+                  {isActive ? (
+                    <Check className="size-4 shrink-0 text-primary" />
+                  ) : id === "silent" ? (
+                    <VolumeX className="size-4 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <Play className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
 

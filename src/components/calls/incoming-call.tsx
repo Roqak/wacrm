@@ -29,13 +29,12 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/use-auth";
 import { createClient } from "@/lib/supabase/client";
-import { playChime } from "@/lib/notification-sound";
+import { startRinging } from "@/lib/ringtones";
 import type { WhatsAppCallRow } from "@/types";
 
 /** Meta stops ringing well before this; it only clears rows whose
  *  terminate webhook never arrived. */
 const RING_TIMEOUT_MS = 75_000;
-const RING_INTERVAL_MS = 1_500;
 const ICE_GATHER_TIMEOUT_MS = 3_000;
 const MEDIA_CONNECT_TIMEOUT_MS = 5_000;
 
@@ -235,9 +234,8 @@ export function IncomingCall() {
   const shouldRing = ringing.length > 0 && !active;
   useEffect(() => {
     if (!shouldRing) return;
-    playChime(0.25);
-    const timer = setInterval(() => playChime(0.25), RING_INTERVAL_MS);
-    return () => clearInterval(timer);
+    // Ringtone is a per-device choice (Settings → Appearance → Sound).
+    return startRinging(0.25);
   }, [shouldRing]);
 
   // One clock for the call timer and expiring stale rings.

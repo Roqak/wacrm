@@ -11,6 +11,12 @@ and polish.
 
 ## [Unreleased]
 
+**Choose the call ringtone.** Settings → Appearance → Sound now has an
+**Incoming call ringtone** picker: Classic (the previous sound), Phone,
+Marimba, Digital, Gentle, or Silent. Picking one plays it. The choice is
+saved per device, like the message sound, and applies to the next call
+without a reload.
+
 **Security fixes ported from upstream.** A batch of upstream security
 fixes, adapted to multi-business membership (`account_members`).
 Highlights:
