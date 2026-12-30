@@ -91,6 +91,6 @@
     "proxy-addr": "^2.0.8",
     "source-map-js": "^1.2.2",
     "cross-spawn": "^7.1.2",
-    "undici": "^7.29.1"
+    "undici": "$undici"
   }
 }
