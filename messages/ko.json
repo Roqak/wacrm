@@ -310,7 +310,10 @@
       "deals": "딜",
       "noTags": "태그 없음",
       "noDeals": "딜 없음",
-      "addNotePlaceholder": "메모 추가..."
+      "addNotePlaceholder": "메모 추가...",
+      "callViaWhatsapp": "WhatsApp으로 통화",
+      "callTimelineEntry": "WhatsApp 음성 통화",
+      "callLogFailed": "통화를 타임라인에 기록하지 못했습니다"
     },
     "aiBanner": {
       "pausedTitle": "이 대화에서 AI 어시스턴트가 일시 중지됨",

@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import type { Contact, Deal, ContactNote, Tag } from "@/types";
 import {
   Phone,
+  PhoneCall,
   Mail,
   Copy,
   Check,
@@ -18,14 +19,22 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { toast } from "sonner";
 import { format } from "date-fns";
 import { useTranslations } from "next-intl";
 
 interface ContactSidebarProps {
   contact: Contact | null;
+  /**
+   * The open conversation with this contact, when there is one. The
+   * click-to-dial entry (see `handleCallOnWhatsApp`) is written to the
+   * conversation's timeline, so a bare contact viewed outside a thread
+   * hides the button instead of guessing a conversation.
+   */
+  conversationId: string | null;
 }
 
-export function ContactSidebar({ contact }: ContactSidebarProps) {
+export function ContactSidebar({ contact, conversationId }: ContactSidebarProps) {
   const tSidebar = useTranslations("Inbox.sidebar");
   const tThread = useTranslations("Inbox.messageThread");
 
@@ -89,6 +98,47 @@ export function ContactSidebar({ contact }: ContactSidebarProps) {
     // React Compiler's inference agrees with the manual dep list —
     // fixes the `preserve-manual-memoization` lint error.
   }, [contact]);
+
+  /**
+   * Outbound click-to-dial (Phase 0 of "we should be able to call").
+   * wacrm stays observe-only on the Wire — placing API-dialed calls
+   * would mean self-hosted WebRTC media + per-minute Meta pricing (see
+   * CHANGELOG under "call tracking"). Instead the agent dials from
+   * their own WhatsApp through the wa.me deep link, and wacrm records
+   * a `content_type: 'call'` timeline entry so the thread still shows
+   * the attempted call (final status and duration are unknown and so
+   * deliberately left off).
+   *
+   * The window.open fires before the DB write: browsers may block
+   * popups for clicks whose JS awaits in between, and a failed log
+   * write must not cost the agent their dial.
+   */
+  const handleCallOnWhatsApp = useCallback(async () => {
+    if (!contact?.phone || !conversationId) return;
+
+    window.open(
+      `https://wa.me/${contact.phone.replace(/\D/g, "")}`,
+      "_blank",
+      "noopener,noreferrer"
+    );
+
+    const supabase = createClient();
+    const { error } = await supabase
+      .from("messages")
+      .insert({
+        conversation_id: conversationId,
+        sender_type: "agent",
+        content_type: "call",
+        content_text: tSidebar("callTimelineEntry"),
+        status: "sent",
+      });
+
+    if (error) {
+      console.error("Error logging click-to-dial entry:", error);
+      toast.error(tSidebar("callLogFailed"));
+    }
+    // Dep is the whole `contact` object; see handleCopyPhone.
+  }, [contact, conversationId, tSidebar]);
 
   const handleAddNote = useCallback(async () => {
     if (!contact || !newNote.trim()) return;
@@ -169,6 +219,21 @@ export function ContactSidebar({ contact }: ContactSidebarProps) {
                 <Copy className="h-3 w-3 text-muted-foreground" />
               )}
             </button>
+
+            {/* Click-to-dial: opens the agent's own WhatsApp against the
+                contact and logs the attempt on the timeline (Phase 0).
+                Hidden when there's no open conversation to log to. */}
+            {conversationId && (
+              <Button
+                onClick={handleCallOnWhatsApp}
+                variant="outline"
+                size="sm"
+                className="w-full justify-start gap-2 text-muted-foreground"
+              >
+                <PhoneCall className="h-4 w-4" />
+                {tSidebar("callViaWhatsapp")}
+              </Button>
+            )}
 
             {contact.email && (
               <div className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-muted-foreground">

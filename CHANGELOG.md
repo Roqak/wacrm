@@ -26,6 +26,13 @@ app's webhook to the **`calls`** field (the Cloud API's
 > members read access). No backfill — calls made before the update were
 > never recorded and so cannot be reconstructed.
 
+Outbound calls: agents can click-to-dial a customer via the
+**Call on WhatsApp** button in the contact panel — it opens the agent's
+own WhatsApp against the contact (via `wa.me`) and writes a timeline
+entry. wacrm itself never places or answers calls; API-dialed calling
+(self-hosted WebRTC media + per-minute Meta pricing + call-permission
+management) is out of scope.
+
 Per-member conversation visibility: an admin can now limit a teammate to
 the conversations assigned to them. Ollama joins OpenAI and Anthropic as
 an AI provider — including a server you run yourself, so conversations
