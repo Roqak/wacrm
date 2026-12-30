@@ -11,6 +11,36 @@ and polish.
 
 ## [Unreleased]
 
+**Security fixes ported from upstream.** A batch of upstream security
+fixes, adapted to multi-business membership (`account_members`).
+Highlights:
+- Service-role writes, automations, flows, templates, tags and
+  broadcasts are scoped to the caller's or the webhook's account.
+- Each webhook delivery is bound to the business whose Meta app
+  signed it.
+- The Meta token is only sent to Meta media hosts.
+- User-supplied URLs are pinned to the address that was validated,
+  and replies from outside servers are size-capped.
+- Message rows are agent-insert-only.
+- Linked rows (conversation/deal → contact, tags, custom values,
+  replies) must stay in one account.
+- Automation step cycles are refused.
+- A demoted or removed admin's open invitations, webhooks and API keys
+  are stopped. Switching the active business doesn't trigger this.
+- Dependencies are bumped (`npm audit --omit=dev` is clean).
+
+> **Migration required:** apply, in order,
+> `054_storage_scoped_select.sql` through `064_former_admin_access.sql`.
+> - `063_same_account_row_links.sql` stops without changing anything if
+>   a conversation points at another account's contact. Its error hint
+>   gives the query to find them.
+> - `064` raises a WARNING listing still-working API keys whose maker
+>   is no longer an admin. Review them.
+>
+> **Behaviour change:** an OpenAI-compatible AI base URL that resolves to
+> a private or loopback address (e.g. a local Ollama) is now refused
+> unless the server sets `AI_ALLOW_PRIVATE_BASE_URL=true`.
+
 **WhatsApp call tracking.** Inbound and outbound WhatsApp voice/video
 calls are now logged to the CRM: the conversation timeline shows each
 terminated call as an entry ("Call (4:32)", "Missed call"), closed
