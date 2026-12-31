@@ -261,7 +261,11 @@
       "notSentReason": "Not sent: {reason}",
       "windowClosed": "Not sent: more than 24 hours since the customer last wrote. Send a template instead.",
       "retry": "Retry",
-      "retrying": "Retrying…"
+      "retrying": "Retrying…",
+      "paymentIssue": "Not sent: your WhatsApp Business account has an unpaid bill with Meta. Pay it in Meta Business Suite → Billing, then retry.",
+      "showMore": "Show more",
+      "showLess": "Show less",
+      "showDetails": "Show details"
     },
     "mediaViewer": {
       "counter": "{index} of {total}",

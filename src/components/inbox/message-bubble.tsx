@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { cn } from "@/lib/utils";
 import type { Message, MessageReaction } from "@/types";
 import {
@@ -66,6 +67,10 @@ interface MessageBubbleProps {
 /** Meta's 24-hour customer-service window has closed — retrying the same
  *  free-form message can't work, only a template can. */
 const META_WINDOW_CLOSED = 131047;
+/** The WhatsApp Business account has an unsettled Meta bill. */
+const META_PAYMENT_ISSUE = 131042;
+/** Reasons longer than this start collapsed to two lines. */
+const LONG_REASON = 120;
 
 function FailureNote({
   message,
@@ -76,32 +81,62 @@ function FailureNote({
   onRetry?: () => void;
   t: ReturnType<typeof useTranslations>;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const reason = [message.error_title, message.error_details]
     .filter(Boolean)
     .join(" — ");
   const retrying = message.status === "sending";
+
+  // Known codes get a plain-English line; Meta's raw text stays available
+  // under "Show details".
+  const summary =
+    message.error_code === META_WINDOW_CLOSED
+      ? t("windowClosed")
+      : message.error_code === META_PAYMENT_ISSUE
+        ? t("paymentIssue")
+        : null;
+  const text = summary ?? (reason ? t("notSentReason", { reason }) : t("notSent"));
+  const details = summary && reason ? reason : null;
+  const collapsible = !summary && reason.length > LONG_REASON;
+
   return (
-    <div className="mt-1 flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-0.5 text-[11px]">
+    // w-full + min-w-0 keep a long unbroken URL inside the bubble column
+    // instead of widening it past the thread edge.
+    <div className="mt-1 flex w-full min-w-0 flex-col items-end gap-0.5 text-[11px]">
       {!retrying && (
-        <span className="text-red-500 dark:text-red-400" title={reason || undefined}>
-          {message.error_code === META_WINDOW_CLOSED
-            ? t("windowClosed")
-            : reason
-              ? t("notSentReason", { reason })
-              : t("notSent")}
-        </span>
+        <div className="w-full text-right text-red-500 [overflow-wrap:anywhere] dark:text-red-400">
+          <span className={cn(collapsible && !expanded && "line-clamp-2")}>
+            <LinkifyText text={text} isAgent={false} />
+          </span>
+          {expanded && details && (
+            <span className="mt-0.5 block text-muted-foreground">
+              <LinkifyText text={details} isAgent={false} />
+            </span>
+          )}
+        </div>
       )}
-      {onRetry && (
-        <button
-          type="button"
-          onClick={onRetry}
-          disabled={retrying}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-primary hover:bg-muted disabled:opacity-60"
-        >
-          <RotateCw className={cn("h-3 w-3", retrying && "animate-spin")} />
-          {retrying ? t("retrying") : t("retry")}
-        </button>
-      )}
+      <div className="flex items-center gap-1">
+        {!retrying && (collapsible || details) && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="rounded-md px-1.5 py-0.5 text-muted-foreground hover:bg-muted"
+          >
+            {expanded ? t("showLess") : collapsible ? t("showMore") : t("showDetails")}
+          </button>
+        )}
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={retrying}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-primary hover:bg-muted disabled:opacity-60"
+          >
+            <RotateCw className={cn("h-3 w-3", retrying && "animate-spin")} />
+            {retrying ? t("retrying") : t("retry")}
+          </button>
+        )}
+      </div>
     </div>
   );
 }
