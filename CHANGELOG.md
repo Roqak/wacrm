@@ -11,6 +11,26 @@ and polish.
 
 ## [Unreleased]
 
+**Retry failed messages.** **Migration required:**
+`066_message_send_request.sql`. Apply it before deploying, because
+every inbox send now writes the new column.
+
+- A message Meta rejects is now saved in the thread as **Not sent**,
+  with Meta's reason. Before this it only lived in the browser and
+  disappeared on reload or when the next message arrived.
+- Sends that fail later (reported by Meta's status webhook) show the
+  reason too.
+- Failed messages you or a teammate sent from the inbox have a
+  **Retry** button. It re-sends exactly what was sent, template
+  variables included. The resent copy appears at the bottom of the
+  thread and the failed copy is removed.
+- If more than 24 hours have passed since the customer last wrote, the
+  note says to send a template instead.
+- Messages that failed before this update can't be retried. Send them
+  again from the composer.
+- Failed sends no longer count as replies in AI auto-reply context or
+  in the dashboard's sent and response-time stats.
+
 **Inbox improvements** (ported from upstream):
 
 - **Clickable links.** Web links (`https://…` or `www.…`) in message

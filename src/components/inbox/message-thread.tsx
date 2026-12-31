@@ -53,6 +53,10 @@ import { TemplatePicker } from "./template-picker";
 import { AiThreadBanner } from "./ai-thread-banner";
 import { buildReplyPreview } from "./reply-quote";
 import { renderTemplateBody } from "@/lib/whatsapp/template-body";
+import {
+  metaErrorCode,
+  stripMetaErrorPrefix,
+} from "@/lib/whatsapp/meta-error-code";
 import { resolveAssignmentResult } from "@/lib/inbox/assignment";
 import {
   businessReactionOn,
@@ -73,6 +77,8 @@ interface MessageThreadProps {
   onMessagesLoaded: (messages: Message[]) => void;
   onNewMessage: (message: Message) => void;
   onUpdateMessage: (id: string, updates: Partial<Message>) => void;
+  /** Drops a message from the thread (a failed one, once retried). */
+  onRemoveMessage: (id: string) => void;
   onStatusChange: (conversationId: string, status: ConversationStatus) => void;
   onAssignChange: (
     conversationId: string,
@@ -161,6 +167,7 @@ export function MessageThread({
   onMessagesLoaded,
   onNewMessage,
   onUpdateMessage,
+  onRemoveMessage,
   onStatusChange,
   onAssignChange,
   onBack,
@@ -472,6 +479,67 @@ export function MessageThread({
     }
   }, [messages]);
 
+  // A send Meta rejected comes back with the id of the `failed` row the
+  // server saved. Turn the optimistic bubble into that row (so the
+  // realtime INSERT dedupes against it) instead of a dead-end temp
+  // bubble. Returns whether it was saved, i.e. is now retryable.
+  const settleFailedSend = useCallback(
+    (tempId: string, body: { failed_message_id?: unknown }, reason: string) => {
+      const failedId = body?.failed_message_id;
+      if (typeof failedId !== "string") {
+        onUpdateMessage(tempId, { status: "failed" });
+        return false;
+      }
+      const stored = stripMetaErrorPrefix(reason);
+      onUpdateMessage(tempId, {
+        id: failedId,
+        status: "failed",
+        error_title: stored,
+        error_code: metaErrorCode(stored),
+        error_details: null,
+        // Only its presence matters client-side: it marks the row retryable.
+        send_request: true,
+      });
+      return true;
+    },
+    [onUpdateMessage],
+  );
+
+  const handleRetry = useCallback(
+    async (msg: Message) => {
+      onUpdateMessage(msg.id, { status: "sending" });
+      const markFailed = (reason: string) => {
+        const stored = stripMetaErrorPrefix(reason);
+        onUpdateMessage(msg.id, {
+          status: "failed",
+          error_title: stored,
+          error_code: metaErrorCode(stored),
+          error_details: null,
+        });
+      };
+      try {
+        const res = await fetch(`/api/whatsapp/messages/${msg.id}/retry`, {
+          method: "POST",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const reason = data?.error || `HTTP ${res.status}`;
+          toast.error(`Retry failed: ${reason}`);
+          // 409 = a teammate's retry is in flight; realtime will settle it.
+          if (res.status !== 409) markFailed(reason);
+          return;
+        }
+        // The resent copy arrives via realtime INSERT; the failed one is gone.
+        onRemoveMessage(msg.id);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "network error";
+        toast.error(`Retry failed: ${reason}`);
+        markFailed(reason);
+      }
+    },
+    [onUpdateMessage, onRemoveMessage],
+  );
+
   const handleSend = useCallback(
     async (text: string, replyToId?: string) => {
       if (!conversation) return;
@@ -514,7 +582,7 @@ export function MessageThread({
           console.error("Failed to send message:", reason);
           toast.error(`Failed to send: ${reason}`);
           // Mark the optimistic bubble as failed so the user sees what happened
-          onUpdateMessage(tempId, { status: "failed" });
+          settleFailedSend(tempId, payload, reason);
           return;
         }
 
@@ -529,7 +597,7 @@ export function MessageThread({
         onUpdateMessage(tempId, { status: "failed" });
       }
     },
-    [conversation, onNewMessage, onUpdateMessage]
+    [conversation, onNewMessage, onUpdateMessage, settleFailedSend]
   );
 
   const handleSendMedia = useCallback(
@@ -582,10 +650,12 @@ export function MessageThread({
           const reason = data?.error || `HTTP ${res.status}`;
           console.error("Failed to send media:", reason);
           toast.error(`Failed to send: ${reason}`);
-          onUpdateMessage(tempId, { status: "failed" });
-          // The upload never reached the recipient — GC the orphaned
-          // object rather than leaving it in the bucket forever.
-          void deleteAccountMedia(CHAT_MEDIA_BUCKET, payload.path).catch(() => {});
+          // The upload never reached the recipient. If the failed send
+          // was saved it still points at the file (for retry); otherwise
+          // GC the orphaned object rather than leaving it in the bucket.
+          if (!settleFailedSend(tempId, data, reason)) {
+            void deleteAccountMedia(CHAT_MEDIA_BUCKET, payload.path).catch(() => {});
+          }
           return;
         }
 
@@ -598,7 +668,7 @@ export function MessageThread({
         void deleteAccountMedia(CHAT_MEDIA_BUCKET, payload.path).catch(() => {});
       }
     },
-    [conversation, onNewMessage, onUpdateMessage],
+    [conversation, onNewMessage, onUpdateMessage, settleFailedSend],
   );
 
   const handleSendInteractive = useCallback(
@@ -642,7 +712,7 @@ export function MessageThread({
           const reason = data?.error || `HTTP ${res.status}`;
           console.error("Failed to send interactive message:", reason);
           toast.error(`Failed to send: ${reason}`);
-          onUpdateMessage(tempId, { status: "failed" });
+          settleFailedSend(tempId, data, reason);
           return;
         }
 
@@ -654,7 +724,7 @@ export function MessageThread({
         onUpdateMessage(tempId, { status: "failed" });
       }
     },
-    [conversation, onNewMessage, onUpdateMessage],
+    [conversation, onNewMessage, onUpdateMessage, settleFailedSend],
   );
 
   const handleStatusChange = useCallback(
@@ -734,7 +804,7 @@ export function MessageThread({
           const reason = payload?.error || `HTTP ${res.status}`;
           console.error("Failed to send template:", reason);
           toast.error(`Failed to send template: ${reason}`);
-          onUpdateMessage(tempId, { status: "failed" });
+          settleFailedSend(tempId, payload, reason);
           return;
         }
 
@@ -746,7 +816,7 @@ export function MessageThread({
         onUpdateMessage(tempId, { status: "failed" });
       }
     },
-    [conversation, onNewMessage, onUpdateMessage],
+    [conversation, onNewMessage, onUpdateMessage, settleFailedSend],
   );
 
   // Build a quick id → Message map so reply quotes can be rendered without
@@ -1220,6 +1290,13 @@ export function MessageThread({
                           reactions={msgReactions}
                           onToggleReaction={handlePillToggle}
                           onOpenMedia={handleMediaChange}
+                          onRetry={
+                            msg.send_request &&
+                            !msg.id.startsWith("temp-") &&
+                            (msg.status === "failed" || msg.status === "sending")
+                              ? () => void handleRetry(msg)
+                              : undefined
+                          }
                         />
                       </MessageActions>
                     );

@@ -256,7 +256,12 @@
       "downloadFailed": "Couldn't download the attachment",
       "viewImage": "View image",
       "expandVideo": "Expand video",
-      "imageAlt": "Shared image"
+      "imageAlt": "Shared image",
+      "notSent": "Not sent",
+      "notSentReason": "Not sent: {reason}",
+      "windowClosed": "Not sent: more than 24 hours since the customer last wrote. Send a template instead.",
+      "retry": "Retry",
+      "retrying": "Retrying…"
     },
     "mediaViewer": {
       "counter": "{index} of {total}",

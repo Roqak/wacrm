@@ -56,6 +56,7 @@ import {
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils';
 import { applyPendingMessageStatuses } from '@/lib/whatsapp/message-status-sync';
+import { metaErrorCode } from '@/lib/whatsapp/meta-error-code';
 import type { MessageTemplate } from '@/types';
 import {
   resolveTemplateRow,
@@ -79,6 +80,9 @@ export const VALID_MESSAGE_TYPES = [
 export class SendMessageError extends Error {
   readonly code: string;
   readonly status: number;
+  /** Set when Meta rejected the send and it was saved as a `failed`
+   *  row (see `persistFailure`), so the caller can point at it. */
+  failedMessageId?: string;
   constructor(code: string, message: string, status: number) {
     super(message);
     this.name = 'SendMessageError';
@@ -86,6 +90,60 @@ export class SendMessageError extends Error {
     this.status = status;
   }
 }
+
+/**
+ * The original send parameters, stored on `messages.send_request`
+ * (migration 066) so a failed send can be retried exactly. The
+ * conversation and sender are deliberately absent: a retry always
+ * targets the failed row's own conversation, sent by whoever retries.
+ */
+export interface StoredSendRequest {
+  messageType: string;
+  contentText: string | null;
+  mediaUrl: string | null;
+  filename: string | null;
+  templateName: string | null;
+  templateLanguage: string | null;
+  templateParams: string[] | null;
+  templateMessageParams: unknown;
+  interactivePayload: InteractiveMessagePayload | null;
+  replyToMessageId: string | null;
+}
+
+/**
+ * Read a stored `send_request` back into send params. Returns null for
+ * anything that isn't one (older rows, hand-written junk). The send
+ * core re-validates everything, so this only checks the shape.
+ */
+export function sendParamsFromStored(
+  raw: unknown
+): Omit<SendMessageParams, 'conversationId'> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.messageType !== 'string' || !r.messageType) return null;
+  const str = (v: unknown) => (typeof v === 'string' ? v : null);
+  const templateParams = Array.isArray(r.templateParams)
+    ? r.templateParams.filter((v): v is string => typeof v === 'string')
+    : undefined;
+  const interactive =
+    r.interactivePayload && typeof r.interactivePayload === 'object'
+      ? (r.interactivePayload as InteractiveMessagePayload)
+      : null;
+  return {
+    messageType: r.messageType,
+    contentText: str(r.contentText),
+    mediaUrl: str(r.mediaUrl),
+    filename: str(r.filename),
+    templateName: str(r.templateName),
+    templateLanguage: str(r.templateLanguage),
+    templateParams,
+    templateMessageParams: r.templateMessageParams ?? undefined,
+    interactivePayload: interactive,
+    replyToMessageId: str(r.replyToMessageId),
+  };
+}
+
+export { metaErrorCode } from '@/lib/whatsapp/meta-error-code';
 
 export interface SendMessageParams {
   conversationId: string;
@@ -120,6 +178,13 @@ export interface SendMessageParams {
    * API passes `api`.
    */
   source?: FlowTokenSource;
+  /**
+   * When Meta rejects the send, save it as a `failed` message (with the
+   * reason and its `send_request`) so it stays in the thread and can be
+   * retried. The inbox sets this; the public API doesn't, since its
+   * callers get the error back and retry themselves.
+   */
+  persistFailure?: boolean;
 }
 
 export interface SendMessageResult {
@@ -234,8 +299,24 @@ export async function sendMessageToConversation(
     replyToMessageId,
     senderId,
     source = 'inbox',
+    persistFailure = false,
   } = params;
   let { interactivePayload } = params;
+
+  // Captured before anything below rewrites the payload (a WhatsApp
+  // Form gets a freshly minted flow_token), so a retry mints its own.
+  const sendRequest: StoredSendRequest = {
+    messageType,
+    contentText: contentText ?? null,
+    mediaUrl: mediaUrl ?? null,
+    filename: filename ?? null,
+    templateName: templateName ?? null,
+    templateLanguage: templateLanguage ?? null,
+    templateParams: templateParams ?? null,
+    templateMessageParams: templateMessageParams ?? null,
+    interactivePayload: params.interactivePayload ?? null,
+    replyToMessageId: replyToMessageId ?? null,
+  };
 
   if (!conversationId) {
     throw new SendMessageError(
@@ -403,6 +484,27 @@ export async function sendMessageToConversation(
         }
       : (templateMessageParams as SendTimeParams | undefined);
 
+  // The text we persist (computed before the send so a rejected send
+  // can be saved with the same body).
+  // Interactive messages persist the body as content_text (so the
+  // conversation-list preview reads sensibly) plus the full structured
+  // payload so the thread can re-render the buttons / rows.
+  //
+  // Templates persist the *substituted* body. The composer pre-renders
+  // and posts it as contentText; every other caller (the public API,
+  // most importantly) sends none, and storing null there left the
+  // Inbox rendering an empty bubble — issue #483.
+  const persistedText =
+    messageType === 'interactive'
+      ? interactivePayload!.body
+      : messageType === 'template'
+        ? templateContentText(
+            templateRow,
+            templateBodyParams(templateParams, templateMessageParams),
+            contentText
+          )
+        : (contentText ?? null);
+
   const attempt = async (phone: string): Promise<string> => {
     if (messageType === 'template') {
       const result = await sendTemplateMessage({
@@ -534,7 +636,44 @@ export async function sendMessageToConversation(
     const message =
       err instanceof Error ? err.message : 'Unknown Meta API error';
     console.error('[send-message] Meta send failed for all variants:', message);
-    throw new SendMessageError('meta_error', `Meta API error: ${message}`, 502);
+    const sendError = new SendMessageError(
+      'meta_error',
+      `Meta API error: ${message}`,
+      502
+    );
+    if (persistFailure) {
+      // Keep the message in the thread as failed, with Meta's reason, so
+      // it can be retried instead of vanishing with the optimistic bubble.
+      const { data: failedRow, error: failedErr } = await db
+        .from('messages')
+        .insert({
+          conversation_id: conversationId,
+          sender_type: 'agent',
+          sender_id: senderId ?? null,
+          content_type: messageType,
+          content_text: persistedText,
+          media_url: mediaUrl || null,
+          template_name: templateName || null,
+          interactive_payload:
+            messageType === 'interactive' ? sendRequest.interactivePayload : null,
+          status: 'failed',
+          error_code: metaErrorCode(message),
+          error_title: message.slice(0, 1000),
+          reply_to_message_id: replyToMessageId || null,
+          send_request: sendRequest,
+        })
+        .select('id')
+        .single();
+      if (failedErr || !failedRow) {
+        console.error(
+          '[send-message] could not save the failed message:',
+          failedErr?.message
+        );
+      } else {
+        sendError.failedMessageId = failedRow.id as string;
+      }
+    }
+    throw sendError;
   }
 
   if (templateFlow && templateFlowToken) {
@@ -576,27 +715,6 @@ export async function sendMessageToConversation(
       .eq('account_id', accountId);
   }
 
-  // Persist the sent message. Field names MUST match the messages
-  // schema (see 001_initial_schema.sql).
-  // Interactive messages persist the body as content_text (so the
-  // conversation-list preview reads sensibly) plus the full structured
-  // payload so the thread can re-render the buttons / rows.
-  //
-  // Templates persist the *substituted* body. The composer pre-renders
-  // and posts it as contentText; every other caller (the public API,
-  // most importantly) sends none, and storing null there left the
-  // Inbox rendering an empty bubble — issue #483.
-  const persistedText =
-    messageType === 'interactive'
-      ? interactivePayload!.body
-      : messageType === 'template'
-        ? templateContentText(
-            templateRow,
-            templateBodyParams(templateParams, templateMessageParams),
-            contentText
-          )
-        : (contentText ?? null);
-
   const { data: messageRecord, error: msgError } = await db
     .from('messages')
     .insert({
@@ -612,6 +730,7 @@ export async function sendMessageToConversation(
       message_id: waMessageId,
       status: 'sent',
       reply_to_message_id: replyToMessageId || null,
+      send_request: sendRequest,
     })
     .select()
     .single();

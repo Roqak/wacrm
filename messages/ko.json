@@ -256,7 +256,12 @@
       "downloadFailed": "첨부파일을 다운로드할 수 없습니다",
       "viewImage": "이미지 보기",
       "expandVideo": "동영상 확대",
-      "imageAlt": "공유된 이미지"
+      "imageAlt": "공유된 이미지",
+      "notSent": "전송되지 않음",
+      "notSentReason": "전송되지 않음: {reason}",
+      "windowClosed": "전송되지 않음: 고객의 마지막 메시지 후 24시간이 지났습니다. 대신 템플릿을 보내세요.",
+      "retry": "다시 시도",
+      "retrying": "다시 시도 중…"
     },
     "mediaViewer": {
       "counter": "{total}개 중 {index}번째",

@@ -182,6 +182,8 @@ export async function POST(request: Request) {
         // teammate's message is indistinguishable from every other's
         // — and unrecoverably so, since nothing else records it.
         senderId: userId,
+        // A send Meta rejects stays in the thread as `failed`, retryable.
+        persistFailure: true,
       })
 
       return NextResponse.json({
@@ -193,7 +195,14 @@ export async function POST(request: Request) {
     } catch (err) {
       if (err instanceof SendMessageError) {
         return NextResponse.json(
-          { error: err.message },
+          {
+            error: err.message,
+            // The saved failed row, when there is one — the inbox drops
+            // its optimistic bubble in favour of it.
+            ...(err.failedMessageId
+              ? { failed_message_id: err.failedMessageId }
+              : {}),
+          },
           { status: proxySafeStatus(err.status) }
         )
       }

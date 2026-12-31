@@ -331,6 +331,16 @@ BEGIN
     RAISE EXCEPTION 'normalize_storage_media_urls triggers are missing — migration 065 did not apply';
   END IF;
 
+  -- 066: every inbox send writes messages.send_request, so without the
+  -- column every send fails at the insert.
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'messages'
+      AND column_name = 'send_request'
+  ) THEN
+    RAISE EXCEPTION 'messages.send_request is missing — migration 066 did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

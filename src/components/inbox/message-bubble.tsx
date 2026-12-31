@@ -14,6 +14,7 @@ import {
   ClipboardCheck,
   PhoneIncoming,
   PhoneOutgoing,
+  RotateCw,
 } from "lucide-react";
 import { format } from "date-fns";
 import { ReplyQuote } from "./reply-quote";
@@ -54,6 +55,55 @@ interface MessageBubbleProps {
    * stays inline and non-clickable.
    */
   onOpenMedia?: (messageId: string) => void;
+  /**
+   * Re-sends a failed outbound message. Passed only when the message is
+   * retryable (saved with its original send request); the bubble then
+   * shows a Retry button under the failure reason.
+   */
+  onRetry?: () => void;
+}
+
+/** Meta's 24-hour customer-service window has closed — retrying the same
+ *  free-form message can't work, only a template can. */
+const META_WINDOW_CLOSED = 131047;
+
+function FailureNote({
+  message,
+  onRetry,
+  t,
+}: {
+  message: Message;
+  onRetry?: () => void;
+  t: ReturnType<typeof useTranslations>;
+}) {
+  const reason = [message.error_title, message.error_details]
+    .filter(Boolean)
+    .join(" — ");
+  const retrying = message.status === "sending";
+  return (
+    <div className="mt-1 flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-0.5 text-[11px]">
+      {!retrying && (
+        <span className="text-red-500 dark:text-red-400" title={reason || undefined}>
+          {message.error_code === META_WINDOW_CLOSED
+            ? t("windowClosed")
+            : reason
+              ? t("notSentReason", { reason })
+              : t("notSent")}
+        </span>
+      )}
+      {onRetry && (
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={retrying}
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-primary hover:bg-muted disabled:opacity-60"
+        >
+          <RotateCw className={cn("h-3 w-3", retrying && "animate-spin")} />
+          {retrying ? t("retrying") : t("retry")}
+        </button>
+      )}
+    </div>
+  );
 }
 
 function StatusIcon({ status }: { status: Message["status"] }) {
@@ -287,6 +337,7 @@ export function MessageBubble({
   reactions,
   onToggleReaction,
   onOpenMedia,
+  onRetry,
 }: MessageBubbleProps) {
   const t = useTranslations("Inbox.bubble");
 
@@ -368,6 +419,10 @@ export function MessageBubble({
           {isAgent && <StatusIcon status={message.status} />}
         </div>
       </div>
+      {message.sender_type === "agent" &&
+        (message.status === "failed" || (onRetry && message.status === "sending")) && (
+          <FailureNote message={message} onRetry={onRetry} t={t} />
+        )}
       {reactions && reactions.length > 0 && onToggleReaction && (
         <MessageReactions
           reactions={reactions}

@@ -322,6 +322,16 @@ export interface Message {
   status: MessageStatus;
   created_at: string;
   reply_to_message_id?: string;
+  /** Meta's reason for a failed send (migration 056). Only set on
+   *  `status === 'failed'` outbound rows. */
+  error_code?: number | null;
+  error_title?: string | null;
+  error_details?: string | null;
+  /**
+   * Original send parameters of an agent message (migration 066). Its
+   * presence is what makes a failed message retryable.
+   */
+  send_request?: unknown;
   /**
    * Only set when `content_type === 'interactive'` — the stable id of
    * the button or list row the customer tapped. The Flows engine uses

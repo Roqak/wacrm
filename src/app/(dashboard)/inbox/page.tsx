@@ -272,6 +272,15 @@ function InboxPageInner() {
           prev.map((m) => (m.id === newMsg.id ? { ...m, ...newMsg } : m))
         );
       }
+
+      if (event.eventType === "DELETE") {
+        // A failed message removed after a successful retry (possibly by a
+        // teammate). DELETE payloads carry only the primary key.
+        const goneId = event.old?.id;
+        if (goneId) {
+          setMessages((prev) => prev.filter((m) => m.id !== goneId));
+        }
+      }
     },
     [activeConversation, hydrateConversation]
   );
@@ -554,6 +563,10 @@ function InboxPageInner() {
     []
   );
 
+  const handleRemoveMessage = useCallback((id: string) => {
+    setMessages((prev) => prev.filter((m) => m.id !== id));
+  }, []);
+
   const handleStatusChange = useCallback(
     (conversationId: string, status: ConversationStatus) => {
       setConversations((prev) =>
@@ -649,6 +662,7 @@ function InboxPageInner() {
             onMessagesLoaded={handleMessagesLoaded}
             onNewMessage={handleNewMessage}
             onUpdateMessage={handleUpdateMessage}
+            onRemoveMessage={handleRemoveMessage}
             onStatusChange={handleStatusChange}
             onAssignChange={handleAssignChange}
             onBack={handleCloseConversation}

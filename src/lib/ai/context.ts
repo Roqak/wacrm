@@ -26,6 +26,9 @@ export async function buildConversationContext(
     .select('sender_type, content_text')
     .eq('conversation_id', conversationId)
     .eq('content_type', 'text')
+    // A failed send never reached the customer — don't show it to the
+    // model as something we said.
+    .neq('status', 'failed')
     .order('created_at', { ascending: false })
     .limit(limit)
 
