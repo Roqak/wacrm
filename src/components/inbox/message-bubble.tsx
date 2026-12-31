@@ -93,7 +93,7 @@ function FailureNote({
     message.error_code === META_WINDOW_CLOSED
       ? t("windowClosed")
       : message.error_code === META_PAYMENT_ISSUE
-        ? t("paymentIssue")
+        ? t(onRetry ? "paymentIssue" : "paymentIssueNoRetry")
         : null;
   const text = summary ?? (reason ? t("notSentReason", { reason }) : t("notSent"));
   const details = summary && reason ? reason : null;

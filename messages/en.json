@@ -263,6 +263,7 @@
       "retry": "Retry",
       "retrying": "Retrying…",
       "paymentIssue": "Not sent: your WhatsApp Business account has an unpaid bill with Meta. Pay it in Meta Business Suite → Billing, then retry.",
+      "paymentIssueNoRetry": "Not sent: your WhatsApp Business account has an unpaid bill with Meta. Pay it in Meta Business Suite → Billing, then send the message again.",
       "showMore": "Show more",
       "showLess": "Show less",
       "showDetails": "Show details"

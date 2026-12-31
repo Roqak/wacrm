@@ -263,6 +263,7 @@
       "retry": "다시 시도",
       "retrying": "다시 시도 중…",
       "paymentIssue": "전송되지 않음: WhatsApp 비즈니스 계정에 Meta 미납 요금이 있습니다. Meta 비즈니스 스위트 → 결제에서 납부한 후 다시 시도하세요.",
+      "paymentIssueNoRetry": "전송되지 않음: WhatsApp 비즈니스 계정에 Meta 미납 요금이 있습니다. Meta 비즈니스 스위트 → 결제에서 납부한 후 메시지를 다시 보내세요.",
       "showMore": "더 보기",
       "showLess": "접기",
       "showDetails": "자세히 보기"
