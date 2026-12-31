@@ -64,6 +64,11 @@ type WindowWithWebkitAudio = Window &
 
 let context: AudioContext | null = null;
 
+/** Shared with the call ringtones so one user gesture unlocks both. */
+export function getAudioContext(): AudioContext | null {
+  return getContext();
+}
+
 function getContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   if (context) return context;

@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { Loader2, Upload, Trash2, Mail, CircleAlert } from 'lucide-react';
 
 import { createClient } from '@/lib/supabase/client';
+import { mediaProxyUrl } from '@/lib/storage/media-ref';
 import { useAuth } from '@/hooks/use-auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -17,6 +18,7 @@ import {
 import { Card, CardContent } from '@/components/ui/card';
 import { useTranslations } from 'next-intl';
 import { SettingsPanelHead } from './settings-panel-head';
+import { BrowserNotificationsCard } from './browser-notifications-card';
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const ALLOWED_MIME = new Set([
@@ -131,10 +133,7 @@ export function ProfileForm() {
         if (uploadError) {
           throw new Error(t('uploadFailed', { message: uploadError.message }));
         }
-        const {
-          data: { publicUrl },
-        } = supabase.storage.from('avatars').getPublicUrl(path);
-        nextAvatarUrl = publicUrl;
+        nextAvatarUrl = mediaProxyUrl('avatars', path);
       } else if (removeAvatar) {
         nextAvatarUrl = null;
       }
@@ -352,6 +351,10 @@ export function ProfileForm() {
           </Button>
         </div>
       </form>
+
+      {/* Device-scoped, so it lives outside the profile form and its
+          Save button — flipping the switch applies immediately. */}
+      <BrowserNotificationsCard className="mt-6" />
     </section>
   );
 }

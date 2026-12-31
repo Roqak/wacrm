@@ -6,10 +6,9 @@ import type {
   ConditionStepConfig,
   KeywordMatchTriggerConfig,
   InteractiveReplyTriggerConfig,
+  FormSubmittedTriggerConfig,
   TagTriggerConfig,
   SendMessageStepConfig,
-  SendButtonsStepConfig,
-  SendListStepConfig,
   SendTemplateStepConfig,
   SendWebhookStepConfig,
   TagStepConfig,
@@ -22,8 +21,12 @@ import { supabaseAdmin } from './admin-client'
 import { addContactTagIfAbsent } from '@/lib/contacts/tag-write'
 import { MAX_TAG_CHAIN_DEPTH, getTagChainDepth } from '@/lib/contacts/tag-chain'
 import { engineSendText, engineSendTemplate, engineSendInteractive } from './meta-send'
-import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
+import {
+  validateInteractivePayload,
+  type InteractiveMessagePayload,
+} from '@/lib/whatsapp/interactive'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
+import { isBlockedDestinationError, pinnedFetch } from '@/lib/webhooks/pinned-fetch'
 
 // ------------------------------------------------------------
 // Public API
@@ -42,6 +45,8 @@ export interface AutomationContext {
   agent_id?: string
   /** Button / list-row id the customer tapped, for interactive_reply. */
   interactive_reply_id?: string
+  /** Local `whatsapp_flows.id` of a submitted form, for form_submitted. */
+  flow_id?: string
 }
 
 export interface DispatchInput {
@@ -88,6 +93,32 @@ export async function runAutomationsForTrigger(input: DispatchInput): Promise<vo
       }
       if (!owned) {
         console.warn('[automations] contact not in account, refusing dispatch', input.contactId)
+        return
+      }
+    }
+
+    // Same argument for `context.conversation_id` (GHSA-m4fx-g6pr-hrw8).
+    // It rides in on the same caller-supplied body, and every send step
+    // writes a `messages` row and a `conversations` preview update keyed
+    // on it through the service-role client — so an unvalidated id let a
+    // caller inject a message into another tenant's conversation. Refuse
+    // the same way: silently, with no existence oracle.
+    if (input.context?.conversation_id) {
+      const { data: conv, error: convErr } = await db
+        .from('conversations')
+        .select('id')
+        .eq('id', input.context.conversation_id)
+        .eq('account_id', input.accountId)
+        .maybeSingle()
+      if (convErr) {
+        console.error('[automations] conversation ownership check failed:', convErr)
+        return
+      }
+      if (!conv) {
+        console.warn(
+          '[automations] conversation not in account, refusing dispatch',
+          input.context.conversation_id,
+        )
         return
       }
     }
@@ -239,6 +270,8 @@ interface ExecuteArgs {
   startPosition: number
   logId: string | null
   triggerEvent: string
+  /** Condition steps already entered on this path — a repeat means a parent cycle. */
+  scopeChain?: readonly string[]
 }
 
 async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
@@ -306,6 +339,11 @@ async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
 
     try {
       if (step.step_type === 'condition') {
+        // A parent_step_id cycle would recurse forever. Migration 062
+        // blocks new cycles; this stops any row written before it.
+        if ((args.scopeChain ?? []).includes(step.id)) {
+          throw new Error('automation steps form a loop')
+        }
         const cfg = step.step_config as ConditionStepConfig
         const taken = await evaluateCondition(cfg, args)
         results.push({
@@ -322,6 +360,7 @@ async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
           branch: taken ? 'yes' : 'no',
           startPosition: 0,
           logId: args.logId,
+          scopeChain: [...(args.scopeChain ?? []), step.id],
         })
         continue
       }
@@ -376,8 +415,9 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
     }
 
     case 'send_buttons':
-    case 'send_list': {
-      const payload = step.step_config as SendButtonsStepConfig | SendListStepConfig
+    case 'send_list':
+    case 'send_form': {
+      const payload = step.step_config as unknown as InteractiveMessagePayload
       if (!args.contactId) throw new Error(`${step.step_type} needs a contact`)
       // Validate against Meta's limits before the network call so a bad
       // payload surfaces as a clear failed-step detail rather than a raw
@@ -595,7 +635,7 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         throw new Error('send_webhook: destination not allowed')
       }
       const body = cfg.body_template ? interpolate(cfg.body_template, args) : JSON.stringify(args.context)
-      const res = await fetch(cfg.url, {
+      const res = await pinnedFetch(cfg.url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...(cfg.headers ?? {}) },
         body,
@@ -604,6 +644,9 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         // so a hung/slow internal host can't tie up the runner.
         redirect: 'manual',
         signal: AbortSignal.timeout(10_000),
+      }).catch((err: unknown) => {
+        if (isBlockedDestinationError(err)) throw new Error('send_webhook: destination not allowed')
+        throw err
       })
       if (!res.ok) throw new Error(`webhook returned ${res.status}`)
       return `webhook ${res.status}`
@@ -637,7 +680,21 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
  */
 async function resolveConversationId(args: ExecuteArgs): Promise<string> {
   const fromCtx = args.context.conversation_id
-  if (fromCtx) return fromCtx
+  if (fromCtx) {
+    // Re-verify rather than trust the context. Dispatch already checks
+    // a caller-supplied id, but a resumed run replays a context that
+    // was persisted rows ago, and this is the last point before a
+    // service-role write keyed on it (GHSA-m4fx-g6pr-hrw8).
+    const { data, error } = await supabaseAdmin()
+      .from('conversations')
+      .select('id')
+      .eq('id', fromCtx)
+      .eq('account_id', args.automation.account_id)
+      .maybeSingle()
+    if (error) throw new Error(`conversation lookup failed: ${error.message}`)
+    if (!data?.id) throw new Error('conversation does not belong to this account')
+    return data.id as string
+  }
   if (!args.contactId) throw new Error('cannot resolve conversation: no contact')
   const { data, error } = await supabaseAdmin()
     .from('conversations')
@@ -722,6 +779,15 @@ export function triggerMatches(automation: Automation, ctx: AutomationContext | 
       return false
     }
     return cfg.reply_ids.includes(replyId)
+  }
+
+  // Any form, or only the listed ones. A submission from a form that
+  // isn't in the local catalog (no flow_id) matches only "any form".
+  if (automation.trigger_type === 'form_submitted') {
+    const cfg = automation.trigger_config as FormSubmittedTriggerConfig
+    const ids = Array.isArray(cfg?.flow_ids) ? cfg.flow_ids : []
+    if (ids.length === 0) return true
+    return Boolean(ctx?.flow_id && ids.includes(ctx.flow_id))
   }
 
   if (automation.trigger_type === 'tag_added') {

@@ -11,6 +11,7 @@ import {
   validateSendMessageParams,
   SendMessageError,
 } from '@/lib/whatsapp/send-message'
+import { proxySafeStatus } from '@/lib/http/proxy-safe-status'
 
 // The dashboard's outbound-send endpoint. It owns auth, per-user rate
 // limiting, and the two ways the UI targets a thread — an existing
@@ -83,7 +84,7 @@ export async function POST(request: Request) {
       })
     } catch (err) {
       if (err instanceof SendMessageError) {
-        return NextResponse.json({ error: err.message }, { status: err.status })
+        return NextResponse.json({ error: err.message }, { status: proxySafeStatus(err.status) })
       }
       throw err
     }
@@ -181,18 +182,28 @@ export async function POST(request: Request) {
         // teammate's message is indistinguishable from every other's
         // — and unrecoverably so, since nothing else records it.
         senderId: userId,
+        // A send Meta rejects stays in the thread as `failed`, retryable.
+        persistFailure: true,
       })
 
       return NextResponse.json({
         success: true,
+        conversation_id: conversationId,
         message_id: result.messageId,
         whatsapp_message_id: result.whatsappMessageId,
       })
     } catch (err) {
       if (err instanceof SendMessageError) {
         return NextResponse.json(
-          { error: err.message },
-          { status: err.status }
+          {
+            error: err.message,
+            // The saved failed row, when there is one — the inbox drops
+            // its optimistic bubble in favour of it.
+            ...(err.failedMessageId
+              ? { failed_message_id: err.failedMessageId }
+              : {}),
+          },
+          { status: proxySafeStatus(err.status) }
         )
       }
       throw err
@@ -232,14 +243,18 @@ async function findOrCreateConversation(
   userId: string,
   contactId: string,
 ): Promise<FindOrCreateResult> {
-  const { data: existing } = await supabase
-    .from('conversations')
-    .select('id')
-    .eq('account_id', accountId)
-    .eq('contact_id', contactId)
-    .maybeSingle()
+  const findExisting = async () => {
+    const { data } = await supabase
+      .from('conversations')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('contact_id', contactId)
+      .maybeSingle()
+    return (data?.id as string | undefined) ?? null
+  }
 
-  if (existing) return { ok: true, id: existing.id }
+  const existingId = await findExisting()
+  if (existingId) return { ok: true, id: existingId }
 
   // A restricted member's own new thread is auto-assigned to them by the
   // BEFORE INSERT trigger in 040, so the `.select('id')` read-back below
@@ -256,6 +271,11 @@ async function findOrCreateConversation(
 
   if (error) {
     if (error.code === '23505') {
+      // Either a concurrent request created the thread between our read
+      // and the insert (reuse it), or it exists but this member's
+      // conversation scope (040) hides it.
+      const racedId = await findExisting()
+      if (racedId) return { ok: true, id: racedId }
       return { ok: false, reason: 'hidden' }
     }
     console.error('Error creating conversation for contact send:', error.message)

@@ -2,6 +2,12 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createAdminClient } from '@supabase/supabase-js'
 import {
+  ForbiddenError,
+  UnauthorizedError,
+  requireRole,
+  toErrorResponse,
+} from '@/lib/auth/account'
+import {
   registerPhoneNumber,
   subscribeWabaToApp,
   verifyPhoneNumber,
@@ -165,33 +171,35 @@ export async function GET() {
  */
 export async function POST(request: Request) {
   try {
-    const supabase = await createClient()
+    const { supabase, accountId, userId } = await requireRole('admin')
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const accountId = await resolveAccountId(supabase, user.id)
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
 
     const body = await request.json()
-    const { phone_number_id, waba_id, access_token, verify_token, pin } = body
+    const { phone_number_id, waba_id, access_token, verify_token, pin, meta_app_secret } = body
 
     if (!access_token || !phone_number_id) {
       return NextResponse.json(
         { error: 'access_token and phone_number_id are required' },
         { status: 400 }
       )
+    }
+
+    // Per-account Meta App Secret (migration 048) — only needed when
+    // THIS number is delivered by a Meta app other than the deployment's
+    // own. Empty/absent means "leave whatever is stored unchanged":
+    // the webhook reads the secret on every POST, and silently wiping
+    // it because the field was left blank on an unrelated re-save
+    // would drop the whole business's inbound traffic.
+    let metaAppSecret: string | undefined
+    if (typeof meta_app_secret === 'string' && meta_app_secret.trim() !== '') {
+      const trimmed = meta_app_secret.trim()
+      if (!/^[0-9a-f]{32}$/i.test(trimmed)) {
+        return NextResponse.json(
+          { error: 'A Meta App Secret is 32 hex characters (Meta → App Settings → Basic).' },
+          { status: 400 }
+        )
+      }
+      metaAppSecret = trimmed
     }
 
     if (pin !== undefined && pin !== null && pin !== '') {
@@ -274,7 +282,7 @@ export async function POST(request: Request) {
     // /register when the user didn't provide a PIN this time around.
     const { data: existing } = await supabase
       .from('whatsapp_config')
-      .select('id, registered_at, phone_number_id')
+      .select('id, registered_at, phone_number_id, meta_app_secret')
       .eq('account_id', accountId)
       .maybeSingle()
 
@@ -289,7 +297,7 @@ export async function POST(request: Request) {
     // when the same number is already registered and no PIN was
     // supplied — re-registering an already-active number with a
     // stale PIN would actually fail and undo the active subscription.
-    let registeredAt: string | null = existing?.registered_at ?? null
+    let registeredAt: string | null = sameNumber ? existing.registered_at : null
     let registrationError: string | null = null
     // True when registration was deliberately skipped because no PIN
     // was supplied (see below). Distinct from registrationError — this
@@ -352,8 +360,10 @@ export async function POST(request: Request) {
 
     // Persist everything in one shot. If /register failed we still
     // store the credentials and the error so the UI can guide the
-    // user through a retry.
-    const baseRow = {
+    // user through a retry. meta_app_secret is written only when the
+    // save supplied one — blank fields keep the stored value (see the
+    // comment above).
+    const baseRow: Record<string, unknown> = {
       phone_number_id,
       waba_id: waba_id || null,
       access_token: encryptedAccessToken,
@@ -365,9 +375,25 @@ export async function POST(request: Request) {
       last_registration_error: registrationError,
       updated_at: new Date().toISOString(),
     }
+    if (metaAppSecret !== undefined) {
+      let encryptedSecret: string
+      try {
+        encryptedSecret = encrypt(metaAppSecret)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unknown encryption error'
+        console.error('App secret encryption failed:', message)
+        return NextResponse.json(
+          { error: 'Failed to encrypt the app secret. Check that ENCRYPTION_KEY is a valid 64-character hex string.' },
+          { status: 500 }
+        )
+      }
+      baseRow.meta_app_secret = encryptedSecret
+    } else if (!existing) {
+      baseRow.meta_app_secret = null
+    }
 
     if (existing) {
-      const { error: updateError } = await supabase
+      const { error: updateError } = await supabaseAdmin()
         .from('whatsapp_config')
         .update(baseRow)
         .eq('account_id', accountId)
@@ -384,11 +410,11 @@ export async function POST(request: Request) {
       // (NOT NULL post-017, UNIQUE so duplicates trip the constraint
       // up-front), `user_id` is the audit column identifying which
       // member of the account saved the config.
-      const { error: insertError } = await supabase
+      const { error: insertError } = await supabaseAdmin()
         .from('whatsapp_config')
         .insert({
           account_id: accountId,
-          user_id: user.id,
+          user_id: userId,
           ...baseRow,
         })
 
@@ -426,6 +452,9 @@ export async function POST(request: Request) {
       phone_info: phoneInfo,
     })
   } catch (error) {
+    if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
+      return toErrorResponse(error)
+    }
     console.error('Error in WhatsApp config POST:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
@@ -440,24 +469,7 @@ export async function POST(request: Request) {
  */
 export async function DELETE() {
   try {
-    const supabase = await createClient()
-
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const accountId = await resolveAccountId(supabase, user.id)
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
+    const { supabase, accountId } = await requireRole('admin')
 
     const { error: deleteError } = await supabase
       .from('whatsapp_config')
@@ -474,6 +486,9 @@ export async function DELETE() {
 
     return NextResponse.json({ success: true })
   } catch (error) {
+    if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
+      return toErrorResponse(error)
+    }
     console.error('Error in WhatsApp config DELETE:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }

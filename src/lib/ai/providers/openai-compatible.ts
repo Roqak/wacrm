@@ -7,6 +7,8 @@ import {
   toNetworkError,
   type ProviderArgs,
 } from './shared'
+import { privateBaseUrlAllowed } from './base-url'
+import { isBlockedDestinationError, pinnedFetch } from '@/lib/webhooks/pinned-fetch'
 
 // ============================================================
 // The OpenAI chat-completions wire format, pointed at any origin.
@@ -49,9 +51,15 @@ export async function generateOpenAiCompatible(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
 
+  // Unless the operator opted into private endpoints, connect only to
+  // the public address the hostname resolved to at connect time
+  // (pinned) — closes the DNS-rebinding gap the up-front
+  // assertBaseUrlAllowed check alone leaves open.
+  const doFetch = privateBaseUrlAllowed() ? fetch : pinnedFetch
+
   let res: Response
   try {
-    res = await fetch(`${baseUrl}/v1/chat/completions`, {
+    res = await doFetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -60,15 +68,24 @@ export async function generateOpenAiCompatible(
           { role: 'system', content: systemPrompt },
           ...mergeConsecutive(messages),
         ],
-        max_completion_tokens: MAX_OUTPUT_TOKENS,
+        max_completion_tokens: args.maxOutputTokens ?? MAX_OUTPUT_TOKENS,
         // Ollama streams by default on some client paths; the response
         // parsing below expects one JSON object, so say so explicitly.
         // OpenAI already defaults to false and ignores the repetition.
         stream: false,
       }),
+      // Never follow a redirect: a public origin could 3xx-bounce the
+      // call onto an internal address.
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (err) {
+    if (isBlockedDestinationError(err)) {
+      throw new AiError(
+        `${baseUrl} resolves to a private or loopback address. Set AI_ALLOW_PRIVATE_BASE_URL=true on the server to allow it.`,
+        { code: 'base_url_not_allowed', status: 400 },
+      )
+    }
     throw toNetworkError(err)
   }
 

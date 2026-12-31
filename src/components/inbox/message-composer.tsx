@@ -22,6 +22,7 @@ import {
   Plus,
   MessageSquareDashed,
   Zap,
+  PhoneCall,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { GatedButton } from "@/components/ui/gated-button";
@@ -47,10 +48,13 @@ import {
   MEDIA_MAX_BYTES_BY_KIND,
 } from "@/lib/storage/upload-media";
 import { ReplyQuote } from "./reply-quote";
+import { ReplySuggestions } from "./reply-suggestions";
+import { useAiSuggestionsEnabled } from "@/hooks/use-ai-suggestions-enabled";
 import { useTranslations } from "next-intl";
 import {
   InteractiveBuilder,
   blankButtonsPayload,
+  blankCallPayload,
 } from "@/components/interactive/interactive-builder";
 import { validateInteractivePayload } from "@/lib/whatsapp/interactive";
 import type { InteractiveMessagePayload, QuickReply } from "@/types";
@@ -60,7 +64,7 @@ import { QuickReplyPicker } from "./quick-reply-picker";
 export type ComposerMediaKind = "image" | "video" | "document" | "audio";
 
 /** Supabase Storage bucket holding agent-sent chat attachments (migration 023). */
-export const CHAT_MEDIA_BUCKET = "chat-media";
+export const CHAT_MEDIA_BUCKET = "chat-media" as const;
 
 /** Meta caps media captions at 1024 chars. Enforced here and in the send route. */
 export const MEDIA_CAPTION_MAX = 1024;
@@ -112,6 +116,12 @@ interface MediaDraft {
 interface MessageComposerProps {
   conversationId: string;
   sessionExpired: boolean;
+  /**
+   * Id of the newest customer message when it is the last thing in the
+   * thread, else null. Drives AI reply suggestions — see
+   * `ReplySuggestions` for why it is an id rather than a boolean.
+   */
+  suggestFor?: string | null;
   onSend: (text: string, replyToId?: string) => void;
   onSendMedia: (payload: SendMediaPayload) => void;
   onSendInteractive: (payload: InteractiveMessagePayload, replyToId?: string) => void;
@@ -134,6 +144,7 @@ const OPUS_ENCODER_PATH = "/opus/encoderWorker.min.js";
 export function MessageComposer({
   conversationId,
   sessionExpired,
+  suggestFor = null,
   onSend,
   onSendMedia,
   onSendInteractive,
@@ -252,6 +263,26 @@ export function MessageComposer({
       adjustHeight();
     },
     [adjustHeight]
+  );
+
+  const suggestionsEnabled = useAiSuggestionsEnabled();
+
+  // Load a clicked suggestion into the textarea. Same settle-and-focus
+  // as handleDraft below: grow the box to fit and put the caret at the
+  // end so the agent can edit without another click.
+  const applySuggestion = useCallback(
+    (suggestion: string) => {
+      setText(suggestion);
+      requestAnimationFrame(() => {
+        adjustHeight();
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    },
+    [adjustHeight],
   );
 
   // Ask the AI assistant for a suggested reply and drop it into the
@@ -398,10 +429,10 @@ export function MessageComposer({
       }
       setBusy(true);
       try {
-        const { publicUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
+        const { mediaUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
         // Replacing an existing draft? GC the previous object first.
         removeStaged(draftRef.current?.path);
-        setDraft({ kind, mediaUrl: publicUrl, path, filename: file.name, caption: "" });
+        setDraft({ kind, mediaUrl, path, filename: file.name, caption: "" });
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Upload failed.");
       } finally {
@@ -436,9 +467,9 @@ export function MessageComposer({
       }
       setBusy(true);
       try {
-        const { publicUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
+        const { mediaUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
         removeStaged(draftRef.current?.path);
-        setDraft({ kind: "audio", mediaUrl: publicUrl, path, filename: file.name, caption: "" });
+        setDraft({ kind: "audio", mediaUrl, path, filename: file.name, caption: "" });
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Upload failed.");
       } finally {
@@ -537,6 +568,18 @@ export function MessageComposer({
 
   return (
     <div className="border-t border-border bg-card p-3">
+      {/* Suggestions sit above everything else in the composer so they
+          read as "here is what you could say" before the input, not as
+          an afterthought under it. Renders nothing when the account has
+          the feature off, when the agent has started typing, or when
+          there is no customer message waiting. */}
+      <ReplySuggestions
+        conversationId={conversationId}
+        triggerMessageId={sessionExpired ? null : suggestFor}
+        enabled={suggestionsEnabled}
+        composerBusy={text.trim().length > 0 || !!draft}
+        onPick={applySuggestion}
+      />
       {replyTo && (
         <div className="mb-2">
           <ReplyQuote
@@ -689,6 +732,13 @@ export function MessageComposer({
               <DropdownMenuItem onClick={() => openInteractiveBuilder()}>
                 <MessageSquareDashed className="mr-2 h-4 w-4" />
                 {t("interactiveMessage")}
+              </DropdownMenuItem>
+              {/* A "call us" button: the customer taps it to call the
+                  business on WhatsApp. Customer-initiated, so it works
+                  where Meta blocks calling the customer (e.g. Nigeria). */}
+              <DropdownMenuItem onClick={() => openInteractiveBuilder(blankCallPayload())}>
+                <PhoneCall className="mr-2 h-4 w-4" />
+                {t("askToCall")}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => setQuickReplyOpen(true)}>
                 <Zap className="mr-2 h-4 w-4" />

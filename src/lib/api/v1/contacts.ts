@@ -164,6 +164,18 @@ export async function setContactTags(
   contactId: string,
   tagNames: string[]
 ): Promise<void> {
+  // The API key's db is service-role: verify the contact is this
+  // account's before reading or changing its tags (ported from upstream
+  // a5b9677) — callers check today, but this must not depend on them.
+  const { data: owned, error: ownErr } = await db
+    .from('contacts')
+    .select('id')
+    .eq('id', contactId)
+    .eq('account_id', accountId)
+    .maybeSingle();
+  if (ownErr) throw new ContactError('Failed to read contact', 500);
+  if (!owned) throw new ContactError('Contact not found', 404);
+
   const { tagIdByKey } = await resolveImportTagIds(db, {
     accountId,
     userId: auditUserId,

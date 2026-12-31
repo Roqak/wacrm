@@ -1,11 +1,18 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
+vi.mock("@/lib/webhooks/pinned-fetch", () => ({
+  pinnedFetch: (url: string, init: RequestInit) => globalThis.fetch(url, init),
+  isBlockedDestinationError: () => false,
+}));
+
 // Shared mock state for the service-role client. Lives in a hoisted block
 // so the vi.mock factory below can close over it.
 const h = vi.hoisted(() => ({
   state: {
     owned: null as { id: string } | null,
     ownedCustomField: null as { id: string } | null,
+    /** Row the account-scoped `conversations` lookup resolves. */
+    ownedConversation: null as { id: string } | null,
     automations: [] as Record<string, unknown>[],
     steps: [] as Record<string, unknown>[],
     fromCalls: [] as string[],
@@ -33,6 +40,9 @@ vi.mock("./admin-client", () => {
       }
       // ownership guard / condition read
       return { data: state.owned, error: null };
+    }
+    if (table === "conversations") {
+      return { data: state.ownedConversation, error: null };
     }
     if (table === "custom_fields") {
       // account-scoped ownership lookup for a custom field definition
@@ -112,6 +122,7 @@ const ACCOUNT = "acct-1";
 beforeEach(() => {
   h.state.owned = null;
   h.state.ownedCustomField = null;
+  h.state.ownedConversation = null;
   h.state.automations = [];
   h.state.steps = [];
   h.state.fromCalls = [];
@@ -151,6 +162,43 @@ describe("runAutomationsForTrigger — tenant isolation", () => {
       triggerType: "new_message_received",
       contactId: "c1",
       context: {},
+    });
+
+    expect(h.state.fromCalls).toContain("automations");
+  });
+
+  it("refuses a caller-supplied conversation_id from another account (GHSA-m4fx-g6pr-hrw8)", async () => {
+    // POST /api/automations/engine copies `body.context` verbatim into
+    // the run, so this id is attacker-controlled. The contact is the
+    // caller's own — only the conversation is foreign, which is exactly
+    // what made this a cross-tenant message-injection primitive.
+    h.state.owned = { id: "c1" };
+    h.state.ownedConversation = null; // not in this account
+    h.state.automations = [automationWithUpdateStep()];
+    h.state.steps = [updateStep()];
+
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "new_message_received",
+      contactId: "c1",
+      context: { conversation_id: "victim-conversation-uuid" },
+    });
+
+    expect(h.state.fromCalls).toContain("conversations");
+    expect(h.state.fromCalls).not.toContain("automations");
+    expect(h.state.updateCalls).toHaveLength(0);
+  });
+
+  it("proceeds when the conversation belongs to the account", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.ownedConversation = { id: "conv-1" };
+    h.state.automations = [];
+
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "new_message_received",
+      contactId: "c1",
+      context: { conversation_id: "conv-1" },
     });
 
     expect(h.state.fromCalls).toContain("automations");
@@ -548,5 +596,71 @@ describe("triggerMatches — keyword_match", () => {
   it("ignores empty keywords and empty messages in `word` mode", () => {
     expect(on(automation({ keywords: [""], match_type: "word" }), "anything")).toBe(false);
     expect(on(automation({ keywords: ["hi"], match_type: "word" }), "")).toBe(false);
+  });
+});
+
+describe("triggerMatches — form_submitted", () => {
+  function automation(flow_ids?: string[]): Automation {
+    return {
+      id: "a2",
+      account_id: ACCOUNT,
+      user_id: "u1",
+      name: "on form",
+      trigger_type: "form_submitted",
+      trigger_config: flow_ids ? { flow_ids } : {},
+      is_active: true,
+      execution_count: 0,
+      created_at: "",
+      updated_at: "",
+    };
+  }
+
+  it("matches any form when no forms are listed", () => {
+    expect(triggerMatches(automation(), { flow_id: "f-1" })).toBe(true);
+    expect(triggerMatches(automation([]), {})).toBe(true);
+  });
+
+  it("matches only the listed forms", () => {
+    expect(triggerMatches(automation(["f-1"]), { flow_id: "f-1" })).toBe(true);
+    expect(triggerMatches(automation(["f-1"]), { flow_id: "f-2" })).toBe(false);
+    // A form outside the catalog has no id — it can't match a filter.
+    expect(triggerMatches(automation(["f-1"]), {})).toBe(false);
+  });
+});
+
+describe("condition steps — parent cycle guard", () => {
+  it("fails the run instead of recursing forever when step parents form a cycle", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.automations = [{
+      id: "a1",
+      account_id: ACCOUNT,
+      user_id: "u1",
+      name: "loop",
+      trigger_type: "new_message_received",
+      trigger_config: {},
+      is_active: true,
+    }];
+    // The stub answers every scope query with this one condition, which
+    // is what a row whose parent chain loops back to itself looks like.
+    h.state.steps = [{
+      id: "cond1",
+      automation_id: "a1",
+      step_type: "condition",
+      position: 0,
+      parent_step_id: "cond1",
+      branch: "yes",
+      step_config: { subject: "message_content", value: "x" },
+    }];
+
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "new_message_received",
+      contactId: "c1",
+      context: { message_text: "x" },
+    });
+
+    expect(h.state.logUpdates).toContainEqual(
+      expect.objectContaining({ error_message: "automation steps form a loop" }),
+    );
   });
 });

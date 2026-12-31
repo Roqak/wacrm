@@ -1,6 +1,14 @@
 "use client";
 
-import { Bell, Check, Moon, Palette, Play, SunMoon, Sun } from "lucide-react";
+import {
+  Bell,
+  Check,
+  Moon,
+  Palette,
+  Play,
+  SunMoon,
+  Sun,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -11,10 +19,11 @@ import { cn } from "@/lib/utils";
 import { useTranslations } from "next-intl";
 import { SettingsPanelHead } from "./settings-panel-head";
 import { BrandingCard } from "./branding-card";
+import { RingtonePicker } from "./ringtone-picker";
 
 /**
  * Appearance panel — light/dark mode, accent colour, the
- * inbound-message sound, and branding.
+ * inbound-message sound, the call ringtone, and branding.
  *
  * The first three are device-scoped and save themselves the moment
  * they change: there's no Save button because there's nothing to roll
@@ -120,6 +129,8 @@ export function AppearancePanel() {
             />
           </div>
         </div>
+
+        <RingtonePicker />
 
         <p className="max-w-2xl text-xs text-muted-foreground">
           {t("soundGestureHint")}

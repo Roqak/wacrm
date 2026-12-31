@@ -27,6 +27,12 @@ clone or fork it to run your own CRM.
   agents working one number, per-conversation assignment, status, and
   notes.
 - **Contacts + tags + custom fields**, CSV import, deduplication.
+- **WhatsApp calls** — voice/video calls show in the conversation
+  timeline as entries ("Call (4:32)", "Missed call"), and agents can
+  answer incoming voice calls right in the browser (WebRTC; the call
+  rings anywhere in the dashboard). Requires Calling enabled on the
+  number and the Meta app's webhook subscription to include the
+  `calls` field. wacrm does not place API-dialed calls.
 - **Sales pipelines** (Kanban) with deals linked to conversations.
 - **Broadcasts** with Meta-approved templates, delivery + read
   tracking, per-recipient variable substitution.

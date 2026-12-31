@@ -160,3 +160,27 @@ export async function loadStepsTree(automationId: string): Promise<BuilderStepNo
   }
   return roots
 }
+
+function withoutIds(steps: BuilderStepInput[]): BuilderStepInput[] {
+  return steps.map(({ step_type, step_config, branches }) => ({
+    step_type,
+    step_config,
+    branches: {
+      yes: withoutIds(branches?.yes ?? []),
+      no: withoutIds(branches?.no ?? []),
+    },
+  }))
+}
+
+/**
+ * Copy an automation's steps through the same tree walk the builder
+ * uses, so every copied row gets a fresh id and a parent that exists in
+ * the copy — a broken or cyclic source can't be carried over as-is.
+ */
+export async function copySteps(
+  fromAutomationId: string,
+  toAutomationId: string,
+): Promise<string | null> {
+  const original = await loadStepsTree(fromAutomationId)
+  return insertSteps(toAutomationId, withoutIds(original))
+}

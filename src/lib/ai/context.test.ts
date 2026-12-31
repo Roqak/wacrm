@@ -3,12 +3,14 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildConversationContext } from './context'
 
 /** Minimal fake matching the query chain in buildConversationContext:
- *  from().select().eq().eq().order().limit() → { data, error }. */
-function fakeDb(rows: unknown[]): SupabaseClient {
+ *  from().select().eq().eq().neq().order().limit() → { data, error }.
+ *  `neqs` records the exclusions applied. */
+function fakeDb(rows: unknown[], neqs: unknown[][] = []): SupabaseClient {
   const chain = {
     from: () => chain,
     select: () => chain,
     eq: () => chain,
+    neq: (...args: unknown[]) => (neqs.push(args), chain),
     order: () => chain,
     limit: () => Promise.resolve({ data: rows, error: null }),
   }
@@ -49,5 +51,13 @@ describe('buildConversationContext', () => {
       'conv-1',
     )
     expect(out).toEqual([{ role: 'user', content: 'real' }])
+  })
+})
+
+describe('buildConversationContext — failed sends', () => {
+  it('leaves out messages that never reached the customer', async () => {
+    const neqs: unknown[][] = []
+    await buildConversationContext(fakeDb([], neqs), 'cv-1')
+    expect(neqs).toContainEqual(['status', 'failed'])
   })
 })

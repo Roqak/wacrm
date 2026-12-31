@@ -9,8 +9,40 @@
  * instead of a runtime rejection from Meta.
  */
 
+import { isMetaMediaId, parseMetaMediaUrl } from './meta-media-url'
+import { resolveMetaMediaLink } from '@/lib/storage/media-access'
+
 const META_API_VERSION = 'v21.0'
-const META_API_BASE = `https://graph.facebook.com/${META_API_VERSION}`
+/** Exported for sibling Meta clients (e.g. `wa-flows/api.ts`). */
+export const META_API_BASE = `https://graph.facebook.com/${META_API_VERSION}`
+
+// Graph API answers within seconds normally; a call with no timeout can
+// hang for minutes (dead egress, DNS black hole) on a route that also
+// acks webhooks and rides proxy/CF timeouts — seen as Cloudflare 502
+// HTML reaching the browser during a template submit. 20s is generous
+// for every call here except media download, which streams files up to
+// the 16 MB cap.
+const META_CALL_TIMEOUT_MS = 20_000
+
+export async function metaFetch(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<Response> {
+  const { timeoutMs, ...rest } = init ?? {}
+  const ms = timeoutMs ?? META_CALL_TIMEOUT_MS
+  try {
+    return await fetch(url, { ...rest, signal: AbortSignal.timeout(ms) })
+  } catch (e) {
+    // AbortSignal.timeout surfaces as `TimeoutError` — say what hung and
+    // for how long instead of a bare DOMException message.
+    if (e instanceof Error && e.name === 'TimeoutError') {
+      throw new Error(
+        `Meta API call timed out after ${ms / 1000}s (${new URL(url).origin})`,
+      )
+    }
+    throw e
+  }
+}
 
 export interface MetaSendResult {
   messageId: string
@@ -24,14 +56,45 @@ export interface MetaPhoneInfo {
 }
 
 interface MetaErrorResponse {
-  error?: { message?: string; code?: number; type?: string }
+  error?: {
+    message?: string;
+    code?: number;
+    type?: string;
+    /** Present on Graph API field-level rejections (e.g. "Invalid
+     *  parameter" templates carry the actionable text here:
+     *  "sample body text is not provided but is required"). */
+    error_data?: { details?: string };
+    error_subcode?: number;
+    /** Human-readable explanation Meta attaches to many rejections —
+     *  e.g. subcode 2388024 says *why* "Invalid parameter" (a template
+     *  with this name and language already exists). */
+    error_user_title?: string;
+    error_user_msg?: string;
+  }
 }
 
-async function throwMetaError(response: Response, fallback: string): Promise<never> {
+export async function throwMetaError(response: Response, fallback: string): Promise<never> {
   let message = fallback
   try {
     const data = (await response.json()) as MetaErrorResponse
-    if (data.error?.message) message = data.error.message
+    const err = data.error
+    const parts: string[] = []
+    if (err?.message) parts.push(err.message)
+    // "Invalid parameter" alone tells the integrator nothing — Meta's
+    // field-level detail is the actual diagnosis ("sample body text is
+    // not provided…"). Include it, plus the subcode for error-report
+    // lookups.
+    if (err?.error_data?.details) parts.push(err.error_data.details)
+    if (err?.error_user_msg) {
+      parts.push(
+        err.error_user_title
+          ? `${err.error_user_title}: ${err.error_user_msg}`
+          : err.error_user_msg,
+      )
+    }
+    if (parts.length > 0) message = parts.join(' — ')
+    if (err?.error_subcode) message += ` (subcode ${err.error_subcode})`
+    if (err?.code) message += ` (code ${err.code})`
   } catch {
     // response body wasn't JSON — keep the fallback
   }
@@ -56,7 +119,7 @@ export async function verifyPhoneNumber(
 ): Promise<MetaPhoneInfo> {
   const { phoneNumberId, accessToken } = args
   const url = `${META_API_BASE}/${phoneNumberId}?fields=id,display_phone_number,verified_name,quality_rating`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
   if (!response.ok) {
@@ -125,7 +188,7 @@ export async function registerPhoneNumber(
 ): Promise<RegisterPhoneNumberResult> {
   const { phoneNumberId, accessToken, pin } = args
   const url = `${META_API_BASE}/${phoneNumberId}/register`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -169,7 +232,7 @@ export async function subscribeWabaToApp(
 ): Promise<void> {
   const { wabaId, accessToken } = args
   const url = `${META_API_BASE}/${wabaId}/subscribed_apps`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}` },
   })
@@ -201,7 +264,7 @@ export async function getSubscribedApps(
 ): Promise<SubscribedApp[]> {
   const { wabaId, accessToken } = args
   const url = `${META_API_BASE}/${wabaId}/subscribed_apps`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
   if (!response.ok) {
@@ -244,7 +307,7 @@ export async function sendTextMessage(
   if (contextMessageId) {
     body.context = { message_id: contextMessageId }
   }
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -265,8 +328,8 @@ export interface SendMediaMessageArgs {
   phoneNumberId: string
   accessToken: string
   to: string
+  accountId: string
   kind: MediaKind
-  /** Public URL Meta fetches at send time. */
   link: string
   /** Optional caption — Meta caps at 1024 chars. Documents + images + videos accept it; audio does NOT. */
   caption?: string
@@ -276,7 +339,7 @@ export interface SendMediaMessageArgs {
 }
 
 /**
- * Send an image, video, document, or audio (voice note) via a public URL.
+ * Send an image, video, document, or audio (voice note) via a URL.
  *
  * Used by the Flows engine's `send_media` node and the inbox composer's
  * agent-initiated media sends. Mirrors `sendTextMessage` — single fetch,
@@ -290,14 +353,16 @@ export interface SendMediaMessageArgs {
 export async function sendMediaMessage(
   args: SendMediaMessageArgs,
 ): Promise<MetaSendResult> {
-  const { phoneNumberId, accessToken, to, kind, link, caption, filename, contextMessageId } = args
+  const { phoneNumberId, accessToken, to, accountId, kind, link, caption, filename, contextMessageId } = args
   if (!link) throw new Error('sendMediaMessage requires a link.')
   const url = `${META_API_BASE}/${phoneNumberId}/messages`
 
   // Audio accepts neither caption nor filename per Meta's spec — adding
   // either yields a 400. image/video/document accept a caption; only
-  // document accepts a filename.
-  const media: Record<string, unknown> = { link }
+  // document accepts a filename. A link to our private storage is signed
+  // here (after checking it belongs to the sending account) so Meta can
+  // fetch it.
+  const media: Record<string, unknown> = { link: await resolveMetaMediaLink(link, accountId) }
   if (caption && kind !== 'audio') media.caption = caption
   if (kind === 'document' && filename) media.filename = filename
 
@@ -310,7 +375,7 @@ export async function sendMediaMessage(
   }
   if (contextMessageId) body.context = { message_id: contextMessageId }
 
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -331,10 +396,32 @@ import {
   type SendTimeParams,
 } from './template-send-builder'
 
+function isMediaHeaderKind(kind: MessageTemplate['header_type']): boolean {
+  return kind === 'image' || kind === 'video' || kind === 'document'
+}
+
+/**
+ * Header media link for a template send. A link into our private
+ * storage (the template's stored sample or a per-send override) is
+ * signed for Meta after checking it belongs to the sending account.
+ */
+async function resolveTemplateHeaderLink(
+  template: MessageTemplate,
+  messageParams: SendTimeParams | undefined,
+  accountId: string,
+): Promise<string | undefined> {
+  const link = messageParams?.headerMediaUrl ?? template.header_media_url ?? undefined
+  if (!link || messageParams?.headerMediaId || !isMediaHeaderKind(template.header_type)) {
+    return messageParams?.headerMediaUrl
+  }
+  return resolveMetaMediaLink(link, accountId)
+}
+
 export interface SendTemplateMessageArgs {
   phoneNumberId: string
   accessToken: string
   to: string
+  accountId: string
   templateName: string
   language?: string
   /**
@@ -380,6 +467,7 @@ export async function sendTemplateMessage(
     phoneNumberId,
     accessToken,
     to,
+    accountId,
     templateName,
     language = 'en_US',
     params,
@@ -400,9 +488,11 @@ export async function sendTemplateMessage(
       // `messageParams.body` so the new path covers them too.
       body: messageParams?.body ?? params,
       headerText: messageParams?.headerText,
-      headerMediaUrl: messageParams?.headerMediaUrl,
+      headerMediaUrl: await resolveTemplateHeaderLink(template, messageParams, accountId),
       headerMediaId: messageParams?.headerMediaId,
       buttonParams: messageParams?.buttonParams,
+      flowToken: messageParams?.flowToken,
+      flowActionData: messageParams?.flowActionData,
     })
     if (components.length > 0) {
       templatePayload.components = components
@@ -428,7 +518,7 @@ export async function sendTemplateMessage(
     body.context = { message_id: contextMessageId }
   }
 
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -486,7 +576,7 @@ export async function uploadResumableMedia(
     file_type: mimeType,
     access_token: accessToken,
   })
-  const startRes = await fetch(
+  const startRes = await metaFetch(
     `${META_API_BASE}/${appId}/uploads?${startParams.toString()}`,
     { method: 'POST' },
   )
@@ -500,7 +590,7 @@ export async function uploadResumableMedia(
 
   // Step 2 — upload the bytes. Note the `OAuth` auth scheme (not Bearer)
   // and the file_offset header, both required by this endpoint.
-  const uploadRes = await fetch(`${META_API_BASE}/${startData.id}`, {
+  const uploadRes = await metaFetch(`${META_API_BASE}/${startData.id}`, {
     method: 'POST',
     headers: {
       Authorization: `OAuth ${accessToken}`,
@@ -518,6 +608,38 @@ export async function uploadResumableMedia(
     throw new Error('Resumable upload did not return a file handle.')
   }
   return { handle: uploadData.h }
+}
+
+// ------------------------------------------------------------
+// App id of an access token
+// ------------------------------------------------------------
+
+/**
+ * The id of the Meta App that owns/issued the given access token, or
+ * null when Graph won't tell us (invalid / expired token, network or
+ * API failure).
+ *
+ * The Resumable Upload session for template media headers is keyed on
+ * `/{app_id}/uploads`, and Meta requires that app to be the one the
+ * token belongs to — a deployment-wide `META_APP_ID` breaks accounts
+ * whose numbers are served by a different Meta app (the same split
+ * migration 048 handled for webhook signatures). `GET /app` answers
+ * with the token's own app, which is always the right one for the
+ * matching token.
+ */
+export async function resolveMetaAppId(
+  accessToken: string,
+): Promise<string | null> {
+  try {
+    const res = await metaFetch(
+      `${META_API_BASE}/app?fields=id&access_token=${encodeURIComponent(accessToken)}`,
+    )
+    if (!res.ok) return null
+    const data = (await res.json()) as { id?: unknown }
+    return typeof data.id === 'string' && data.id.length > 0 ? data.id : null
+  } catch {
+    return null
+  }
 }
 
 // ============================================================
@@ -556,7 +678,7 @@ export async function submitMessageTemplate(
 ): Promise<SubmitMessageTemplateResult> {
   const { wabaId, accessToken, payload } = args
   const url = `${META_API_BASE}/${wabaId}/message_templates`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -608,7 +730,7 @@ export async function editMessageTemplate(
   const { metaTemplateId, accessToken, components, category } = args
   const body: Record<string, unknown> = { components }
   if (category) body.category = category
-  const response = await fetch(`${META_API_BASE}/${metaTemplateId}`, {
+  const response = await metaFetch(`${META_API_BASE}/${metaTemplateId}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -647,7 +769,7 @@ export async function deleteMessageTemplate(
   const params = new URLSearchParams({ name })
   if (metaTemplateId) params.set('hsm_id', metaTemplateId)
   const url = `${META_API_BASE}/${wabaId}/message_templates?${params.toString()}`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${accessToken}` },
   })
@@ -682,7 +804,7 @@ export async function sendReactionMessage(
 ): Promise<MetaSendResult> {
   const { phoneNumberId, accessToken, to, targetMessageId, emoji } = args
   const url = `${META_API_BASE}/${phoneNumberId}/messages`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -701,6 +823,55 @@ export async function sendReactionMessage(
   }
   const data = await response.json()
   return { messageId: data.messages[0].id }
+}
+
+// ============================================================
+// Typing indicator (rides on the read receipt)
+// ============================================================
+
+export interface SendTypingIndicatorArgs {
+  phoneNumberId: string
+  accessToken: string
+  /** Meta's wamid of the INBOUND message we're about to answer — must
+   *  come from a received-message webhook, not one of our own sends. */
+  messageId: string
+}
+
+/**
+ * Mark an inbound message as read AND show "typing…" to the customer.
+ *
+ * One request does both: Meta's typing indicator is a field on the
+ * read-status update. The indicator clears after 25 seconds or as soon
+ * as the business sends a message, whichever comes first, so there is
+ * nothing to cancel. Meta asks that it only be shown when a reply is
+ * actually coming.
+ *   https://developers.facebook.com/docs/whatsapp/cloud-api/typing-indicators
+ *
+ * Returns nothing — the endpoint answers `{ success: true }` and mints
+ * no message id. Callers should treat it as best-effort: a failure here
+ * must never block the reply that follows.
+ */
+export async function sendTypingIndicator(
+  args: SendTypingIndicatorArgs
+): Promise<void> {
+  const { phoneNumberId, accessToken, messageId } = args
+  const url = `${META_API_BASE}/${phoneNumberId}/messages`
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: messageId,
+      typing_indicator: { type: 'text' },
+    }),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
 }
 
 // ============================================================
@@ -730,6 +901,7 @@ export const INTERACTIVE_LIMITS = {
   bodyMaxLength: 1024,
   footerMaxLength: 60,
   headerTextMaxLength: 60,
+  flowCtaMaxLength: 20,
 } as const
 
 export interface InteractiveButton {
@@ -818,7 +990,75 @@ export async function sendInteractiveButtons(
   if (contextMessageId) body.context = { message_id: contextMessageId }
 
   const url = `${META_API_BASE}/${phoneNumberId}/messages`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
+  const data = await response.json()
+  return { messageId: data.messages[0].id }
+}
+
+export interface SendInteractiveCallArgs {
+  phoneNumberId: string
+  accessToken: string
+  to: string
+  bodyText: string
+  /** Button label (≤ 20 chars). Meta defaults to "Call Now". */
+  displayText?: string
+  /** Minutes the button stays usable (1–43200). Meta defaults to 7 days. */
+  ttlMinutes?: number
+  /** Echoed back as `cta_payload` on the call webhooks (≤ 512 chars). */
+  payload?: string
+  contextMessageId?: string
+}
+
+/**
+ * Send a "call us" button (interactive type `voice_call`). Tapping it
+ * starts a customer-initiated WhatsApp call to this number, which the
+ * Calling webhooks deliver like any inbound call. Needs an open 24-hour
+ * customer service window, and Calling enabled on the number. Meta
+ * allows no header or footer on this type.
+ */
+export async function sendInteractiveCall(
+  args: SendInteractiveCallArgs
+): Promise<MetaSendResult> {
+  const { phoneNumberId, accessToken, to, bodyText, displayText, ttlMinutes, payload, contextMessageId } = args
+  validateInteractiveBody(bodyText)
+  if (displayText !== undefined && (displayText.trim() === '' || displayText.length > 20)) {
+    throw new Error('Call button label must be 1-20 characters.')
+  }
+  if (ttlMinutes !== undefined && (!Number.isInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 43_200)) {
+    throw new Error('Call button expiry must be 1-43200 minutes.')
+  }
+  if (payload !== undefined && payload.length > 512) {
+    throw new Error('Call button payload exceeds 512 chars.')
+  }
+
+  const parameters: Record<string, unknown> = {}
+  if (displayText) parameters.display_text = displayText
+  if (ttlMinutes !== undefined) parameters.ttl_minutes = ttlMinutes
+  if (payload) parameters.payload = payload
+
+  const action: Record<string, unknown> = { name: 'voice_call' }
+  if (Object.keys(parameters).length > 0) action.parameters = parameters
+
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'interactive',
+    interactive: { type: 'voice_call', body: { text: bodyText }, action },
+  }
+  if (contextMessageId) body.context = { message_id: contextMessageId }
+
+  const response = await metaFetch(`${META_API_BASE}/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -950,7 +1190,7 @@ export async function sendInteractiveList(
   if (contextMessageId) body.context = { message_id: contextMessageId }
 
   const url = `${META_API_BASE}/${phoneNumberId}/messages`
-  const response = await fetch(url, {
+  const response = await metaFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -963,6 +1203,110 @@ export async function sendInteractiveList(
   }
   const data = await response.json()
   return { messageId: data.messages[0].id }
+}
+
+export interface SendInteractiveFlowArgs {
+  phoneNumberId: string
+  accessToken: string
+  to: string
+  bodyText: string
+  headerText?: string
+  footerText?: string
+  /** Meta's flow id. */
+  flowId: string
+  /** Label of the button that opens the form (≤ 20 chars). */
+  flowCta: string
+  /** Opaque id Meta echoes back on the submission + endpoint calls. */
+  flowToken: string
+  /** Default `navigate`. */
+  flowAction?: 'navigate' | 'data_exchange'
+  /** Screen to open — required by Meta for `navigate`. */
+  screen?: string
+  /** Initial data for the opening screen (`navigate` only). */
+  data?: Record<string, unknown>
+  /** `draft` sends an unpublished flow (testing). */
+  mode?: 'draft' | 'published'
+  contextMessageId?: string
+}
+
+/**
+ * Send a WhatsApp Flow ("WhatsApp Form") as an interactive message. The
+ * customer taps the CTA, fills the form natively, and Meta delivers a
+ * webhook with `messages[0].interactive.type === 'nfm_reply'` whose
+ * `response_json` carries the fields plus our `flow_token`.
+ *
+ * Only valid inside the 24h customer-service window — outside it, a
+ * form goes out as a template with a FLOW button instead.
+ *
+ *   https://developers.facebook.com/docs/whatsapp/flows/guides/sendingaflow
+ */
+export async function sendInteractiveFlow(
+  args: SendInteractiveFlowArgs
+): Promise<MetaSendResult> {
+  const {
+    phoneNumberId, accessToken, to,
+    bodyText, headerText, footerText,
+    flowId, flowCta, flowToken, flowAction = 'navigate', screen, data, mode,
+    contextMessageId,
+  } = args
+  validateInteractiveBody(bodyText)
+  validateInteractiveHeaderFooter(headerText, footerText)
+  if (!flowId) throw new Error('Flow message requires a flow id.')
+  if (!flowToken) throw new Error('Flow message requires a flow token.')
+  if (!flowCta) throw new Error('Flow message requires a button label.')
+  if (flowCta.length > INTERACTIVE_LIMITS.flowCtaMaxLength) {
+    throw new Error(
+      `Flow button label "${flowCta}" exceeds ${INTERACTIVE_LIMITS.flowCtaMaxLength} chars.`
+    )
+  }
+  if (flowAction === 'navigate' && !screen) {
+    throw new Error('A "navigate" flow message requires the screen to open.')
+  }
+
+  const parameters: Record<string, unknown> = {
+    flow_message_version: '3',
+    flow_token: flowToken,
+    flow_id: flowId,
+    flow_cta: flowCta,
+    flow_action: flowAction,
+  }
+  if (mode === 'draft') parameters.mode = 'draft'
+  if (flowAction === 'navigate') {
+    const actionPayload: Record<string, unknown> = { screen }
+    if (data && Object.keys(data).length > 0) actionPayload.data = data
+    parameters.flow_action_payload = actionPayload
+  }
+
+  const interactive: Record<string, unknown> = {
+    type: 'flow',
+    body: { text: bodyText },
+    action: { name: 'flow', parameters },
+  }
+  if (headerText) interactive.header = { type: 'text', text: headerText }
+  if (footerText) interactive.footer = { text: footerText }
+
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'interactive',
+    interactive,
+  }
+  if (contextMessageId) body.context = { message_id: contextMessageId }
+
+  const response = await metaFetch(`${META_API_BASE}/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
+  const result = await response.json()
+  return { messageId: result.messages[0].id }
 }
 
 function validateInteractiveBody(bodyText: string): void {
@@ -1013,7 +1357,8 @@ export async function getMediaUrl(
   args: GetMediaUrlArgs
 ): Promise<{ url: string; mimeType: string; fileSize: number | null }> {
   const { mediaId, accessToken } = args
-  const response = await fetch(`${META_API_BASE}/${mediaId}`, {
+  if (!isMetaMediaId(mediaId)) throw new Error('Invalid Meta media id')
+  const response = await metaFetch(`${META_API_BASE}/${mediaId}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
   if (!response.ok) {
@@ -1034,6 +1379,42 @@ export async function getMediaUrl(
 export interface DownloadMediaArgs {
   downloadUrl: string
   accessToken: string
+  maxBytes?: number
+}
+
+export const META_MEDIA_MAX_BYTES = 100 * 1024 * 1024
+const META_MEDIA_TIMEOUT_MS = 60_000
+const META_MEDIA_MAX_REDIRECTS = 3
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+export class MediaTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`Media exceeds ${maxBytes} bytes`)
+    this.name = 'MediaTooLargeError'
+  }
+}
+
+async function readBodyCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel()
+    throw new MediaTooLargeError(maxBytes)
+  }
+  if (!response.body) return Buffer.alloc(0)
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel()
+      throw new MediaTooLargeError(maxBytes)
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks, total)
 }
 
 /**
@@ -1043,15 +1424,79 @@ export interface DownloadMediaArgs {
 export async function downloadMedia(
   args: DownloadMediaArgs
 ): Promise<{ buffer: Buffer; contentType: string }> {
-  const { downloadUrl, accessToken } = args
-  const response = await fetch(downloadUrl, {
-    headers: { Authorization: `Bearer ${accessToken}` },
+  const { accessToken, maxBytes = META_MEDIA_MAX_BYTES } = args
+  const signal = AbortSignal.timeout(META_MEDIA_TIMEOUT_MS)
+  let url = parseMetaMediaUrl(args.downloadUrl)
+  for (let redirects = 0; ; redirects++) {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: 'manual',
+      signal,
+    })
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location')
+      await response.body?.cancel()
+      if (!location || redirects >= META_MEDIA_MAX_REDIRECTS) {
+        throw new Error('Media download redirect could not be followed')
+      }
+      url = parseMetaMediaUrl(location, url.toString())
+      continue
+    }
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw new Error(`Media download failed: ${response.status}`)
+    }
+    const contentType =
+      response.headers.get('content-type') || 'application/octet-stream'
+    const buffer = await readBodyCapped(response, maxBytes)
+    return { buffer, contentType }
+  }
+}
+
+// ============================================================
+// Calling (answering user-initiated calls)
+// ============================================================
+//
+// POST /{phone_number_id}/calls drives a call Meta has rung us with:
+//   pre_accept  hand Meta our SDP answer early so media can connect
+//               before the call is formally picked up (avoids clipped
+//               audio at the start)
+//   accept      pick up — same SDP answer
+//   reject      decline a ringing call
+//   terminate   hang up an accepted call
+// Reference: developers.facebook.com/docs/whatsapp/cloud-api/calling
+
+export type CallAction = 'pre_accept' | 'accept' | 'reject' | 'terminate'
+
+export interface SendCallActionArgs {
+  phoneNumberId: string
+  accessToken: string
+  callId: string
+  action: CallAction
+  /** SDP answer — required for pre_accept / accept, ignored otherwise. */
+  sdp?: string
+}
+
+export async function sendCallAction(args: SendCallActionArgs): Promise<void> {
+  const { phoneNumberId, accessToken, callId, action, sdp } = args
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    call_id: callId,
+    action,
+  }
+  if (action === 'pre_accept' || action === 'accept') {
+    if (!sdp) throw new Error(`An SDP answer is required to ${action} a call`)
+    body.session = { sdp_type: 'answer', sdp }
+  }
+  const response = await metaFetch(`${META_API_BASE}/${phoneNumberId}/calls`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
   })
   if (!response.ok) {
-    throw new Error(`Media download failed: ${response.status}`)
+    await throwMetaError(response, `Meta API error: ${response.status}`)
   }
-  const contentType =
-    response.headers.get('content-type') || 'application/octet-stream'
-  const buffer = Buffer.from(await response.arrayBuffer())
-  return { buffer, contentType }
 }

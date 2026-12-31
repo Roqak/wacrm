@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
+  metaErrorCode,
   sendMessageToConversation,
+  sendParamsFromStored,
   SendMessageError,
   type SendMessageParams,
 } from './send-message';
@@ -193,6 +195,11 @@ vi.mock('@/lib/flows/admin-client', () => ({
   }),
 }));
 
+const applyPendingMessageStatuses = vi.hoisted(() => vi.fn(async () => []));
+vi.mock('@/lib/whatsapp/message-status-sync', () => ({
+  applyPendingMessageStatuses,
+}));
+
 interface CapturedWrites {
   message?: Record<string, unknown>;
   conversation?: Record<string, unknown>;
@@ -370,5 +377,142 @@ describe('sendMessageToConversation — template persistence (#483)', () => {
     // name rather than inventing a body.
     expect(captured.message?.content_text).toBeNull();
     expect(captured.conversation?.last_message_text).toBe('[template]');
+  });
+});
+
+describe('sendMessageToConversation — statuses that beat the insert', () => {
+  it('applies any status Meta delivered before the row existed', async () => {
+    applyPendingMessageStatuses.mockClear();
+
+    await sendMessageToConversation(
+      sendPathDb([], {}),
+      'acct-1',
+      { conversationId: 'cv-1', messageType: 'text', contentText: 'hi' }
+    );
+
+    expect(applyPendingMessageStatuses).toHaveBeenCalledTimes(1);
+    expect(applyPendingMessageStatuses).toHaveBeenCalledWith(
+      expect.anything(),
+      'acct-1',
+      'wamid.text'
+    );
+  });
+});
+
+// ============================================================
+// Retry support — the stored send request + saved failures (066).
+// ============================================================
+
+describe('sendMessageToConversation — send_request + failed sends', () => {
+  const metaReject = () =>
+    sendTemplateMessage.mockImplementationOnce(async () => {
+      throw new Error('Message failed to send because more than 24 hours have passed (code 131047)');
+    });
+
+  it('stores the original request on a sent message', async () => {
+    const captured: CapturedWrites = {};
+    await sendMessageToConversation(sendPathDb([TEMPLATE_ROW], captured), 'acct-1', {
+      conversationId: 'cv-1',
+      messageType: 'template',
+      templateName: 'order_update',
+      templateLanguage: 'en',
+      templateMessageParams: { body: ['A123', 'Friday'] },
+      senderId: 'u-1',
+    });
+    expect(captured.message?.send_request).toEqual({
+      messageType: 'template',
+      contentText: null,
+      mediaUrl: null,
+      filename: null,
+      templateName: 'order_update',
+      templateLanguage: 'en',
+      templateParams: null,
+      templateMessageParams: { body: ['A123', 'Friday'] },
+      interactivePayload: null,
+      replyToMessageId: null,
+    });
+  });
+
+  it('saves a Meta-rejected send as failed when asked, with the reason', async () => {
+    metaReject();
+    const captured: CapturedWrites = {};
+    const err = await sendMessageToConversation(
+      sendPathDb([TEMPLATE_ROW], captured),
+      'acct-1',
+      {
+        conversationId: 'cv-1',
+        messageType: 'template',
+        templateName: 'order_update',
+        templateParams: ['A123', 'Friday'],
+        senderId: 'u-1',
+        persistFailure: true,
+      }
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(SendMessageError);
+    expect((err as SendMessageError).status).toBe(502);
+    expect((err as SendMessageError).failedMessageId).toBe('msg-1');
+    expect(captured.message).toMatchObject({
+      status: 'failed',
+      sender_type: 'agent',
+      sender_id: 'u-1',
+      content_text: 'Your order A123 ships on Friday',
+      error_code: 131047,
+    });
+    expect(captured.message).not.toHaveProperty('message_id');
+    expect((captured.message?.send_request as { templateParams: string[] }).templateParams)
+      .toEqual(['A123', 'Friday']);
+    // A failed send is not the conversation's latest message.
+    expect(captured.conversation).toBeUndefined();
+  });
+
+  it('saves nothing on a rejected send by default (public API)', async () => {
+    metaReject();
+    const captured: CapturedWrites = {};
+    const err = await sendMessageToConversation(
+      sendPathDb([TEMPLATE_ROW], captured),
+      'acct-1',
+      { conversationId: 'cv-1', messageType: 'template', templateName: 'order_update' }
+    ).catch((e: unknown) => e);
+    expect((err as SendMessageError).failedMessageId).toBeUndefined();
+    expect(captured.message).toBeUndefined();
+  });
+});
+
+describe('sendParamsFromStored', () => {
+  it('reads a stored request back into send params', () => {
+    expect(
+      sendParamsFromStored({
+        messageType: 'image',
+        contentText: 'cap',
+        mediaUrl: '/api/media/chat-media/a/b.jpg',
+        filename: null,
+        templateName: null,
+        templateLanguage: null,
+        templateParams: ['x', 3],
+        templateMessageParams: null,
+        interactivePayload: null,
+        replyToMessageId: 'm-0',
+      })
+    ).toMatchObject({
+      messageType: 'image',
+      contentText: 'cap',
+      mediaUrl: '/api/media/chat-media/a/b.jpg',
+      templateParams: ['x'],
+      replyToMessageId: 'm-0',
+    });
+  });
+
+  it('rejects anything that is not a stored request', () => {
+    for (const raw of [null, undefined, 'text', [], {}, { messageType: '' }, true]) {
+      expect(sendParamsFromStored(raw)).toBeNull();
+    }
+  });
+});
+
+describe('metaErrorCode', () => {
+  it('pulls the trailing code out of a Meta error message', () => {
+    expect(metaErrorCode('Blocked (subcode 2494010) (code 131049)')).toBe(131049);
+    expect(metaErrorCode('network error')).toBeNull();
   });
 });

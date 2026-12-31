@@ -23,10 +23,10 @@
 // TLS. The decision belongs to whoever runs the server, not to whoever
 // signed up on it.
 //
-// Residual risk, inherited from the webhook guard: this does not defend
-// against DNS rebinding. A hostname that resolves publicly at save time
-// can resolve privately at connect time, because fetch gives no way to
-// pin the resolved address into the socket.
+// DNS rebinding (a hostname that resolves publicly here but privately
+// at connect time) is closed at the request: openai-compatible.ts sends
+// through pinnedFetch, which re-checks the resolved address at connect
+// and connects only to it, whenever private endpoints are not opted in.
 // ============================================================
 
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'

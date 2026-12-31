@@ -10,12 +10,25 @@ import { cn } from "@/lib/utils";
 import { slugify } from "@/components/flows/shared";
 import { INTERACTIVE_LIMITS } from "@/lib/whatsapp/meta-api";
 import {
+  CALL_BUTTON_LIMITS,
   validateInteractivePayload,
   type InteractiveButtonsPayload,
+  type InteractiveCallPayload,
+  type InteractiveFlowPayload,
   type InteractiveListPayload,
   type InteractiveMessagePayload,
 } from "@/lib/whatsapp/interactive";
 import { InteractivePreview } from "./interactive-preview";
+import { FlowFormEditor } from "./flow-form-editor";
+
+type InteractiveKind = InteractiveMessagePayload["kind"];
+const ALL_KINDS: InteractiveKind[] = ["buttons", "list", "flow", "call"];
+const KIND_LABELS: Record<InteractiveKind, string> = {
+  buttons: "Reply buttons",
+  list: "List",
+  flow: "Form",
+  call: "Call button",
+};
 
 // ------------------------------------------------------------
 // Blank payload factories — used to seed a fresh builder and to
@@ -43,6 +56,23 @@ export function blankButtonsPayload(): InteractiveButtonsPayload {
   };
 }
 
+export function blankFlowPayload(): InteractiveFlowPayload {
+  return {
+    kind: "flow",
+    body: "",
+    flow_id: "",
+    cta: "Open form",
+  };
+}
+
+export function blankCallPayload(): InteractiveCallPayload {
+  return {
+    kind: "call",
+    body: "Tap the button below to call us on WhatsApp.",
+    display_text: "Call us",
+  };
+}
+
 export function blankListPayload(): InteractiveListPayload {
   return {
     kind: "list",
@@ -57,11 +87,16 @@ interface InteractiveBuilderProps {
   onChange: (payload: InteractiveMessagePayload) => void;
   /** Show the live WhatsApp-style preview beside the form. Default true. */
   showPreview?: boolean;
+  /**
+   * Which message kinds the toggle offers. Default: all three. An
+   * automation "send form" step pins it to `["flow"]`.
+   */
+  kinds?: InteractiveKind[];
 }
 
 /**
- * Controlled builder for a WhatsApp interactive message (reply buttons
- * or list). Enforces Meta's char limits inline (maxLength + counters)
+ * Controlled builder for a WhatsApp interactive message (reply buttons,
+ * list, a WhatsApp Form, or a "call us" button). Enforces Meta's char limits inline (maxLength + counters)
  * and surfaces a single validation error via `validateInteractivePayload`
  * — the same check the server runs before sending. Shared by the inbox
  * composer, the automation Send node, and the quick-replies manager.
@@ -70,6 +105,7 @@ export function InteractiveBuilder({
   value,
   onChange,
   showPreview = true,
+  kinds = ALL_KINDS,
 }: InteractiveBuilderProps) {
   const [advanced, setAdvanced] = useState(false);
   const validation = validateInteractivePayload(value);
@@ -77,13 +113,22 @@ export function InteractiveBuilder({
   const setField = (patch: Partial<InteractiveMessagePayload>) =>
     onChange({ ...value, ...patch } as InteractiveMessagePayload);
 
-  const switchKind = (kind: "buttons" | "list") => {
+  const switchKind = (kind: InteractiveKind) => {
     if (kind === value.kind) return;
     const shared = { body: value.body, header: value.header, footer: value.footer };
+    if (kind === "call") {
+      // Meta allows no header/footer on a call button; keep only the body
+      // (or the default prompt when there is none yet).
+      const blank = blankCallPayload();
+      onChange({ ...blank, body: value.body.trim() ? value.body : blank.body });
+      return;
+    }
     onChange(
       kind === "buttons"
         ? { ...blankButtonsPayload(), ...shared }
-        : { ...blankListPayload(), ...shared },
+        : kind === "list"
+          ? { ...blankListPayload(), ...shared }
+          : { ...blankFlowPayload(), ...shared },
     );
   };
 
@@ -99,18 +144,18 @@ export function InteractiveBuilder({
       <div className="flex flex-col gap-4 @2xl:flex-row">
         <div className="flex min-w-0 flex-1 flex-col gap-3">
           {/* Kind toggle */}
-          <div className="flex gap-2">
-            <KindButton
-              active={value.kind === "buttons"}
-              label="Reply buttons"
-              onClick={() => switchKind("buttons")}
-            />
-            <KindButton
-              active={value.kind === "list"}
-              label="List"
-              onClick={() => switchKind("list")}
-            />
-          </div>
+          {kinds.length > 1 && (
+            <div className="flex gap-2">
+              {kinds.map((kind) => (
+                <KindButton
+                  key={kind}
+                  active={value.kind === kind}
+                  label={KIND_LABELS[kind]}
+                  onClick={() => switchKind(kind)}
+                />
+              ))}
+            </div>
+          )}
 
           <Field label="Body" counter={`${value.body.length}/${INTERACTIVE_LIMITS.bodyMaxLength}`}>
             <Textarea
@@ -122,6 +167,7 @@ export function InteractiveBuilder({
             />
           </Field>
 
+          {value.kind !== "call" && (
           <div className="grid grid-cols-2 gap-2">
             <Field
               label="Header (optional)"
@@ -146,13 +192,19 @@ export function InteractiveBuilder({
               />
             </Field>
           </div>
+          )}
 
           {value.kind === "buttons" ? (
             <ButtonsEditor value={value} onChange={onChange} advanced={advanced} />
-          ) : (
+          ) : value.kind === "list" ? (
             <ListEditor value={value} onChange={onChange} advanced={advanced} />
+          ) : value.kind === "call" ? (
+            <CallButtonEditor value={value} onChange={onChange} />
+          ) : (
+            <FlowFormEditor value={value} onChange={onChange} advanced={advanced} />
           )}
 
+          {value.kind !== "call" && (
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
             <input
               type="checkbox"
@@ -160,8 +212,9 @@ export function InteractiveBuilder({
               onChange={(e) => setAdvanced(e.target.checked)}
               className="h-3.5 w-3.5 accent-primary"
             />
-            Show reply IDs (advanced)
+            {value.kind === "flow" ? "Show advanced options" : "Show reply IDs (advanced)"}
           </label>
+          )}
 
           {!validation.ok && (
             <p className="text-xs text-red-400">{validation.error}</p>
@@ -179,6 +232,72 @@ export function InteractiveBuilder({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------
+// Call button editor
+// ------------------------------------------------------------
+
+const CALL_EXPIRY_OPTIONS: { minutes: number; label: string }[] = [
+  { minutes: 60, label: "1 hour" },
+  { minutes: 1_440, label: "1 day" },
+  { minutes: 10_080, label: "7 days" },
+  { minutes: 43_200, label: "30 days" },
+];
+/** Meta's own default when no expiry is sent. */
+const DEFAULT_CALL_EXPIRY = 10_080;
+
+function CallButtonEditor({
+  value,
+  onChange,
+}: {
+  value: InteractiveCallPayload;
+  onChange: (p: InteractiveMessagePayload) => void;
+}) {
+  const label = value.display_text ?? "";
+  const expiry = value.ttl_minutes ?? DEFAULT_CALL_EXPIRY;
+  return (
+    <div className="flex flex-col gap-3">
+      <Field
+        label="Button label"
+        counter={`${label.length}/${CALL_BUTTON_LIMITS.displayTextMaxLength}`}
+      >
+        <Input
+          value={label}
+          maxLength={CALL_BUTTON_LIMITS.displayTextMaxLength}
+          onChange={(e) => onChange({ ...value, display_text: e.target.value })}
+          placeholder="Call us"
+          className="bg-muted text-foreground"
+        />
+      </Field>
+      <div>
+        <label className="mb-1.5 block text-xs text-muted-foreground">
+          Button works for
+        </label>
+        <div className="flex flex-wrap gap-2">
+          {CALL_EXPIRY_OPTIONS.map((o) => (
+            <KindButton
+              key={o.minutes}
+              active={expiry === o.minutes}
+              label={o.label}
+              onClick={() =>
+                onChange({
+                  ...value,
+                  // Leave Meta's default implicit rather than sending it.
+                  ttl_minutes: o.minutes === DEFAULT_CALL_EXPIRY ? undefined : o.minutes,
+                })
+              }
+            />
+          ))}
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        The customer taps the button to call this number on WhatsApp, and
+        the call rings in the dashboard. Needs an open 24-hour conversation
+        window and Calling enabled on the number.
+      </p>
     </div>
   );
 }

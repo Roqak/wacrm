@@ -5,6 +5,7 @@ import {
   serializeContact,
   findOrCreateContact,
   ContactError,
+  setContactTags,
 } from './contacts';
 
 describe('serializeContact', () => {
@@ -61,5 +62,34 @@ describe('findOrCreateContact', () => {
     await expect(
       findOrCreateContact(noopDb, 'acc', 'user', { phone: 'not-a-number' })
     ).rejects.toBeInstanceOf(ContactError);
+  });
+});
+
+describe('setContactTags — tenancy (ported from upstream a5b9677)', () => {
+  it('refuses a contact from another account before touching its tags', async () => {
+    const touched: string[] = [];
+    const db = {
+      from: (table: string) => {
+        touched.push(table);
+        if (table !== 'contacts') throw new Error(`unexpected table ${table}`);
+        return {
+          select: () => ({
+            eq: () => ({
+              eq: (_col: string, accountId: string) => ({
+                maybeSingle: async () => ({
+                  data: accountId === 'other-account' ? { id: 'c1' } : null,
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      },
+    } as unknown as Parameters<typeof setContactTags>[0];
+
+    await expect(setContactTags(db, 'acc', 'user', 'c1', ['vip'])).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(touched).toEqual(['contacts']);
   });
 });

@@ -14,15 +14,31 @@ function makeSupabaseStub(
     data: [{ id: 'row-1' }],
     error: null,
   },
+  // Accounts connected to the webhook's WABA (whatsapp_config lookup).
+  wabaAccounts: string[] = ['acc-1'],
 ) {
+  // Only message_templates writes are recorded — the WABA lookup is
+  // asserted through `accountScope`.
   const calls: {
     table: string;
     update?: Record<string, unknown>;
     filter?: { column: string; value: unknown };
+    accountScope?: unknown;
   }[] = [];
 
   const stub = {
     from(table: string) {
+      if (table === 'whatsapp_config') {
+        return {
+          select: () => ({
+            eq: () =>
+              Promise.resolve({
+                data: wabaAccounts.map((account_id) => ({ account_id })),
+                error: null,
+              }),
+          }),
+        };
+      }
       const entry: (typeof calls)[number] = { table };
       calls.push(entry);
       return {
@@ -32,18 +48,23 @@ function makeSupabaseStub(
             eq(column: string, value: unknown) {
               entry.filter = { column, value };
               return {
-                select() {
-                  return Promise.resolve(selectResult);
-                },
-                then(
-                  onFulfilled: (
-                    v: { error: { message: string } | null },
-                  ) => unknown,
-                ) {
-                  // Allow `await supabase.update().eq()` (no .select()).
-                  return Promise.resolve({ error: selectResult.error }).then(
-                    onFulfilled,
-                  );
+                in(_col: string, ids: unknown) {
+                  entry.accountScope = ids;
+                  return {
+                    select() {
+                      return Promise.resolve(selectResult);
+                    },
+                    then(
+                      onFulfilled: (
+                        v: { error: { message: string } | null },
+                      ) => unknown,
+                    ) {
+                      // Allow `await supabase.update().eq().in()` (no .select()).
+                      return Promise.resolve({ error: selectResult.error }).then(
+                        onFulfilled,
+                      );
+                    },
+                  };
                 },
               };
             },
@@ -85,6 +106,7 @@ describe('handleTemplateWebhookChange — status update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_status_update',
+        wabaId: 'WABA-1',
         value: {
           event: 'APPROVED',
           message_template_id: 12345,
@@ -112,6 +134,7 @@ describe('handleTemplateWebhookChange — status update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_status_update',
+        wabaId: 'WABA-1',
         value: {
           event: 'REJECTED',
           message_template_id: 'TMPL_99',
@@ -131,6 +154,7 @@ describe('handleTemplateWebhookChange — status update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_status_update',
+        wabaId: 'WABA-1',
         value: { event: 'REJECTED', message_template_id: '7' },
       },
       stub,
@@ -138,11 +162,73 @@ describe('handleTemplateWebhookChange — status update', () => {
     expect(calls[0].update?.rejection_reason).toBe('Rejected by Meta');
   });
 
-  it('normalises PENDING_REVIEW → PENDING (via shared normalizeStatus)', async () => {
+  it('maps REINSTATED to APPROVED and clears the old rejection', async () => {
     const { stub, calls } = makeSupabaseStub();
     await handleTemplateWebhookChange(
       {
         field: 'message_template_status_update',
+        wabaId: 'WABA-1',
+        value: { event: 'REINSTATED', message_template_id: '1' },
+      },
+      stub,
+    );
+    expect(calls[0].update).toEqual({
+      status: 'APPROVED',
+      rejection_reason: null,
+      submission_error: null,
+    });
+  });
+
+  it.each(['FLAGGED', 'LIMIT_EXCEEDED', 'LOCKED', 'ARCHIVED', 'SOMETHING_NEW'])(
+    'leaves the row untouched on %s, which is not a status we track',
+    async (event) => {
+      const { stub, calls } = makeSupabaseStub();
+      await handleTemplateWebhookChange(
+        {
+          field: 'message_template_status_update',
+          wabaId: 'WABA-1',
+          value: { event, message_template_id: '1' },
+        },
+        stub,
+      );
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it('keeps the rejection reason when a template is paused or disabled', async () => {
+    for (const event of ['PAUSED', 'DISABLED', 'IN_APPEAL']) {
+      const { stub, calls } = makeSupabaseStub();
+      await handleTemplateWebhookChange(
+        {
+          field: 'message_template_status_update',
+          wabaId: 'WABA-1',
+          value: { event, message_template_id: '1' },
+        },
+        stub,
+      );
+      expect(calls[0].update).toEqual({ status: event });
+    }
+  });
+
+  it('maps DELETED to PENDING_DELETION', async () => {
+    const { stub, calls } = makeSupabaseStub();
+    await handleTemplateWebhookChange(
+      {
+        field: 'message_template_status_update',
+        wabaId: 'WABA-1',
+        value: { event: 'DELETED', message_template_id: '1' },
+      },
+      stub,
+    );
+    expect(calls[0].update).toEqual({ status: 'PENDING_DELETION' });
+  });
+
+  it('normalises PENDING_REVIEW → PENDING', async () => {
+    const { stub, calls } = makeSupabaseStub();
+    await handleTemplateWebhookChange(
+      {
+        field: 'message_template_status_update',
+        wabaId: 'WABA-1',
         value: { event: 'PENDING_REVIEW', message_template_id: '1' },
       },
       stub,
@@ -155,6 +241,7 @@ describe('handleTemplateWebhookChange — status update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_status_update',
+        wabaId: 'WABA-1',
         value: { event: 'APPROVED' },
       },
       stub,
@@ -168,6 +255,7 @@ describe('handleTemplateWebhookChange — status update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_status_update',
+        wabaId: 'WABA-1',
         value: {
           event: 'APPROVED',
           message_template_id: 'NEVER_SEEN',
@@ -186,6 +274,7 @@ describe('handleTemplateWebhookChange — quality update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_quality_update',
+        wabaId: 'WABA-1',
         value: {
           message_template_id: '99',
           previous_quality_score: 'GREEN',
@@ -206,6 +295,7 @@ describe('handleTemplateWebhookChange — quality update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_quality_update',
+        wabaId: 'WABA-1',
         value: {
           message_template_id: '99',
           new_quality_score: 'PURPLE', // not a real Meta value
@@ -224,6 +314,7 @@ describe('handleTemplateWebhookChange — components update', () => {
     await handleTemplateWebhookChange(
       {
         field: 'message_template_components_update',
+        wabaId: 'WABA-1',
         value: {
           message_template_id: '5',
           message_template_name: 'x',
@@ -245,6 +336,48 @@ describe('handleTemplateWebhookChange — unknown field', () => {
       // the dispatch should still be safe if the filter is bypassed.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       { field: 'message_template_future_field' as any, value: {} },
+      stub,
+    );
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('handleTemplateWebhookChange — account scope (ported from upstream 9468def)', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  it('only updates templates of the accounts connected to the WABA', async () => {
+    const { stub, calls } = makeSupabaseStub(undefined, ['acc-1', 'acc-2']);
+    await handleTemplateWebhookChange(
+      {
+        field: 'message_template_status_update',
+        wabaId: 'WABA-1',
+        value: { event: 'APPROVED', message_template_id: '1' },
+      },
+      stub,
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].accountScope).toEqual(['acc-1', 'acc-2']);
+  });
+
+  it('changes nothing when the WABA matches no account', async () => {
+    const { stub, calls } = makeSupabaseStub(undefined, []);
+    await handleTemplateWebhookChange(
+      {
+        field: 'message_template_status_update',
+        wabaId: 'WABA-unknown',
+        value: { event: 'APPROVED', message_template_id: '1' },
+      },
+      stub,
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('changes nothing when the entry carries no WABA id', async () => {
+    const { stub, calls } = makeSupabaseStub();
+    await handleTemplateWebhookChange(
+      { field: 'message_template_quality_update', value: { message_template_id: '1', new_quality_score: 'RED' } },
       stub,
     );
     expect(calls).toHaveLength(0);

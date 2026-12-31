@@ -13,6 +13,7 @@ import { useRealtime } from "@/hooks/use-realtime";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
+import { NewConversationDialog } from "@/components/inbox/new-conversation-dialog";
 import { toast } from "sonner";
 import { WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -271,6 +272,15 @@ function InboxPageInner() {
           prev.map((m) => (m.id === newMsg.id ? { ...m, ...newMsg } : m))
         );
       }
+
+      if (event.eventType === "DELETE") {
+        // A failed message removed after a successful retry (possibly by a
+        // teammate). DELETE payloads carry only the primary key.
+        const goneId = event.old?.id;
+        if (goneId) {
+          setMessages((prev) => prev.filter((m) => m.id !== goneId));
+        }
+      }
     },
     [activeConversation, hydrateConversation]
   );
@@ -488,6 +498,37 @@ function InboxPageInner() {
     [activeConversation?.id, router]
   );
 
+  const [newConversationOpen, setNewConversationOpen] = useState(false);
+  const handleOpenNewConversation = useCallback(() => {
+    setNewConversationOpen(true);
+  }, []);
+
+  const handleConversationReady = useCallback(
+    async (convId: string) => {
+      const known = conversations.find((c) => c.id === convId);
+      if (known) {
+        handleSelectConversation(known);
+        return;
+      }
+      const supabase = createClient();
+      const { data, error } = await supabase
+        .from("conversations")
+        .select(CONVERSATION_SELECT)
+        .eq("id", convId)
+        .maybeSingle();
+      if (error || !data) {
+        toast.error(t("openConversationFailed"));
+        return;
+      }
+      const fetched = normalizeConversation(data);
+      setConversations((prev) =>
+        prev.some((c) => c.id === fetched.id) ? prev : [fetched, ...prev],
+      );
+      handleSelectConversation(fetched);
+    },
+    [conversations, handleSelectConversation, t],
+  );
+
   // Mobile "back" — deselect the conversation so the list pane comes
   // back. Also clears the ?c= param so a refresh lands on the list
   // instead of re-opening the thread the user just backed out of.
@@ -521,6 +562,10 @@ function InboxPageInner() {
     },
     []
   );
+
+  const handleRemoveMessage = useCallback((id: string) => {
+    setMessages((prev) => prev.filter((m) => m.id !== id));
+  }, []);
 
   const handleStatusChange = useCallback(
     (conversationId: string, status: ConversationStatus) => {
@@ -590,6 +635,7 @@ function InboxPageInner() {
             conversations={conversations}
             onConversationsLoaded={handleConversationsLoaded}
             resyncToken={resyncToken}
+            onNewConversation={handleOpenNewConversation}
           />
         </div>
 
@@ -616,6 +662,7 @@ function InboxPageInner() {
             onMessagesLoaded={handleMessagesLoaded}
             onNewMessage={handleNewMessage}
             onUpdateMessage={handleUpdateMessage}
+            onRemoveMessage={handleRemoveMessage}
             onStatusChange={handleStatusChange}
             onAssignChange={handleAssignChange}
             onBack={handleCloseConversation}
@@ -632,10 +679,19 @@ function InboxPageInner() {
             toggle — which is itself desktop-only — never affects it. */}
         {contactPanelOpen && (
           <div className="hidden lg:block">
-            <ContactSidebar contact={activeContact} />
+            <ContactSidebar
+              contact={activeContact}
+              conversationId={activeConversation?.id ?? null}
+            />
           </div>
         )}
       </div>
+
+      <NewConversationDialog
+        open={newConversationOpen}
+        onOpenChange={setNewConversationOpen}
+        onConversationReady={handleConversationReady}
+      />
     </div>
   );
 }

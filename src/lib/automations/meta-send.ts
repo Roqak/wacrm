@@ -2,7 +2,9 @@ import { sendTextMessage, sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import type { InteractiveMessagePayload } from '@/lib/whatsapp/interactive'
 import {
   engineSendInteractiveButtons,
+  engineSendInteractiveFlow,
   engineSendInteractiveList,
+  engineSendInteractiveCall,
 } from '@/lib/flows/meta-send'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
@@ -11,6 +13,7 @@ import {
   phoneVariants,
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils'
+import { assertConversationInAccount } from '@/lib/whatsapp/conversation-scope'
 import {
   resolveTemplateRow,
   templateContentText,
@@ -71,8 +74,8 @@ interface SendInteractiveArgs {
 }
 
 /**
- * Send an interactive (reply-buttons or list) message from the
- * automation engine.
+ * Send an interactive (reply-buttons, list, WhatsApp Form or call button) message
+ * from the automation engine.
  *
  * Delegates to the Flows interactive senders
  * (`engineSendInteractiveButtons` / `engineSendInteractiveList`), which
@@ -86,6 +89,14 @@ export async function engineSendInteractive(
 ): Promise<{ whatsapp_message_id: string }> {
   const { payload, accountId, userId, conversationId, contactId } = args
   const common = { accountId, userId, conversationId, contactId }
+  if (payload.kind === 'flow') {
+    const { whatsapp_message_id } = await engineSendInteractiveFlow({
+      ...common,
+      payload,
+      source: 'automation',
+    })
+    return { whatsapp_message_id }
+  }
   if (payload.kind === 'buttons') {
     return engineSendInteractiveButtons({
       ...common,
@@ -93,6 +104,14 @@ export async function engineSendInteractive(
       headerText: payload.header,
       footerText: payload.footer,
       buttons: payload.buttons,
+    })
+  }
+  if (payload.kind === 'call') {
+    return engineSendInteractiveCall({
+      ...common,
+      bodyText: payload.body,
+      displayText: payload.display_text,
+      ttlMinutes: payload.ttl_minutes,
     })
   }
   return engineSendInteractiveList({
@@ -129,6 +148,10 @@ async function sendViaMeta(input: SendInput): Promise<{ whatsapp_message_id: str
   if (contactErr || !contact?.phone) {
     throw new Error('contact not found for this account')
   }
+
+  // Same for the conversation the message lands in — see
+  // conversation-scope.ts (GHSA-m4fx-g6pr-hrw8).
+  await assertConversationInAccount(db, input.conversationId, input.accountId)
 
   const sanitized = sanitizePhoneForMeta(contact.phone)
   if (!isValidE164(sanitized)) {
@@ -168,6 +191,7 @@ async function sendViaMeta(input: SendInput): Promise<{ whatsapp_message_id: str
         phoneNumberId: config.phone_number_id,
         accessToken,
         to: phone,
+        accountId: input.accountId,
         templateName: input.templateName,
         language: input.language,
         params: input.params,
@@ -247,6 +271,7 @@ async function sendViaMeta(input: SendInput): Promise<{ whatsapp_message_id: str
       updated_at: new Date().toISOString(),
     })
     .eq('id', input.conversationId)
+    .eq('account_id', input.accountId)
 
   return { whatsapp_message_id: waMessageId }
 }

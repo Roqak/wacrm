@@ -28,7 +28,10 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { normalizeStatus } from './template-status-normalize'
+import {
+  clearsRejectionReason,
+  templateStatusFromWebhookEvent,
+} from './template-status-normalize'
 
 const TEMPLATE_WEBHOOK_FIELDS = new Set([
   'message_template_status_update',
@@ -65,6 +68,10 @@ interface TemplateComponentsUpdateValue {
 export interface TemplateWebhookChange {
   field: string
   value: unknown
+  /** `entry.id` of the webhook — the WABA the event belongs to. */
+  wabaId?: string
+  /** Whether the delivery's signer may change this account's data. */
+  mayActFor?: (accountId: string) => boolean
 }
 
 /**
@@ -80,30 +87,69 @@ export async function handleTemplateWebhookChange(
   // SupabaseClient here so this module is testable in isolation.
   supabase: SupabaseClient,
 ): Promise<void> {
+  if (change.field === 'message_template_components_update') {
+    handleComponentsUpdate(change.value as TemplateComponentsUpdateValue)
+    return
+  }
+  if (
+    change.field !== 'message_template_status_update' &&
+    change.field !== 'message_template_quality_update'
+  ) {
+    return
+  }
+
+  // Only the accounts connected to the WABA on this entry may be
+  // touched (ported from upstream 9468def). meta_template_id alone is
+  // not a tenant boundary: an event whose WABA matches no account
+  // changes nothing.
+  const accountIds = (await accountsForWaba(change.wabaId, supabase)).filter(
+    (id) => !change.mayActFor || change.mayActFor(id),
+  )
+  if (accountIds.length === 0) {
+    console.warn(
+      `[template-webhook] ${change.field} for WABA ${change.wabaId ?? 'unknown'} matches no connected account — ignored.`,
+    )
+    return
+  }
+
   switch (change.field) {
     case 'message_template_status_update':
       await handleStatusUpdate(
         change.value as TemplateStatusUpdateValue,
         supabase,
+        accountIds,
       )
       return
     case 'message_template_quality_update':
       await handleQualityUpdate(
         change.value as TemplateQualityUpdateValue,
         supabase,
-      )
-      return
-    case 'message_template_components_update':
-      handleComponentsUpdate(
-        change.value as TemplateComponentsUpdateValue,
+        accountIds,
       )
       return
   }
 }
 
+async function accountsForWaba(
+  wabaId: string | undefined,
+  supabase: SupabaseClient,
+): Promise<string[]> {
+  if (!wabaId) return []
+  const { data, error } = await supabase
+    .from('whatsapp_config')
+    .select('account_id')
+    .eq('waba_id', wabaId)
+  if (error) {
+    console.error('[template-webhook] WABA account lookup failed:', error.message)
+    return []
+  }
+  return [...new Set((data ?? []).map((r: { account_id: string }) => r.account_id))]
+}
+
 async function handleStatusUpdate(
   value: TemplateStatusUpdateValue,
   supabase: SupabaseClient,
+  accountIds: string[],
 ): Promise<void> {
   const metaTemplateId =
     value.message_template_id !== undefined
@@ -117,23 +163,30 @@ async function handleStatusUpdate(
     return
   }
 
-  const status = normalizeStatus(value.event)
+  const status = templateStatusFromWebhookEvent(value.event)
+  if (!status) {
+    console.info(
+      `[template-webhook] event ${value.event} for meta_template_id ${metaTemplateId} is not a status change; status left as is`,
+    )
+    return
+  }
 
   // Persist the rejection reason on REJECTED — that's the only event
-  // where Meta sends a human-readable explanation. Clear it on any
-  // other status flip so the UI doesn't show a stale REJECTED banner
-  // after Meta re-approves a resubmitted template.
-  const update: Record<string, unknown> = {
-    status,
-    rejection_reason:
-      status === 'REJECTED' ? value.reason ?? 'Rejected by Meta' : null,
-    submission_error: null,
+  // where Meta sends a human-readable explanation.
+  const update: Record<string, unknown> = { status }
+  if (status === 'REJECTED') {
+    update.rejection_reason = value.reason ?? 'Rejected by Meta'
+    update.submission_error = null
+  } else if (clearsRejectionReason(status)) {
+    update.rejection_reason = null
+    update.submission_error = null
   }
 
   const { data, error } = await supabase
     .from('message_templates')
     .update(update)
     .eq('meta_template_id', metaTemplateId)
+    .in('account_id', accountIds)
     .select('id')
 
   if (error) {
@@ -162,6 +215,7 @@ async function handleStatusUpdate(
 async function handleQualityUpdate(
   value: TemplateQualityUpdateValue,
   supabase: SupabaseClient,
+  accountIds: string[],
 ): Promise<void> {
   const metaTemplateId =
     value.message_template_id !== undefined
@@ -185,6 +239,7 @@ async function handleQualityUpdate(
     .from('message_templates')
     .update({ quality_score: score })
     .eq('meta_template_id', metaTemplateId)
+    .in('account_id', accountIds)
 
   if (error) {
     console.error(

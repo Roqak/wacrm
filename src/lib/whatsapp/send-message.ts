@@ -27,8 +27,21 @@ import {
   sendMediaMessage,
   sendInteractiveButtons,
   sendInteractiveList,
+  sendInteractiveFlow,
+  sendInteractiveCall,
   type MediaKind,
 } from '@/lib/whatsapp/meta-api';
+import {
+  findLocalFlow,
+  FlowSendError,
+  mintFlowToken,
+  prepareFlowPayload,
+  recordFlowToken,
+  templateFlowButton,
+  type FlowTokenSource,
+  type LocalFlowRef,
+} from '@/lib/whatsapp/wa-flows/send';
+import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder';
 import {
   validateInteractivePayload,
   interactivePayloadPreviewText,
@@ -42,6 +55,8 @@ import {
   phoneVariants,
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils';
+import { applyPendingMessageStatuses } from '@/lib/whatsapp/message-status-sync';
+import { metaErrorCode } from '@/lib/whatsapp/meta-error-code';
 import type { MessageTemplate } from '@/types';
 import {
   resolveTemplateRow,
@@ -65,6 +80,9 @@ export const VALID_MESSAGE_TYPES = [
 export class SendMessageError extends Error {
   readonly code: string;
   readonly status: number;
+  /** Set when Meta rejected the send and it was saved as a `failed`
+   *  row (see `persistFailure`), so the caller can point at it. */
+  failedMessageId?: string;
   constructor(code: string, message: string, status: number) {
     super(message);
     this.name = 'SendMessageError';
@@ -72,6 +90,60 @@ export class SendMessageError extends Error {
     this.status = status;
   }
 }
+
+/**
+ * The original send parameters, stored on `messages.send_request`
+ * (migration 066) so a failed send can be retried exactly. The
+ * conversation and sender are deliberately absent: a retry always
+ * targets the failed row's own conversation, sent by whoever retries.
+ */
+export interface StoredSendRequest {
+  messageType: string;
+  contentText: string | null;
+  mediaUrl: string | null;
+  filename: string | null;
+  templateName: string | null;
+  templateLanguage: string | null;
+  templateParams: string[] | null;
+  templateMessageParams: unknown;
+  interactivePayload: InteractiveMessagePayload | null;
+  replyToMessageId: string | null;
+}
+
+/**
+ * Read a stored `send_request` back into send params. Returns null for
+ * anything that isn't one (older rows, hand-written junk). The send
+ * core re-validates everything, so this only checks the shape.
+ */
+export function sendParamsFromStored(
+  raw: unknown
+): Omit<SendMessageParams, 'conversationId'> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.messageType !== 'string' || !r.messageType) return null;
+  const str = (v: unknown) => (typeof v === 'string' ? v : null);
+  const templateParams = Array.isArray(r.templateParams)
+    ? r.templateParams.filter((v): v is string => typeof v === 'string')
+    : undefined;
+  const interactive =
+    r.interactivePayload && typeof r.interactivePayload === 'object'
+      ? (r.interactivePayload as InteractiveMessagePayload)
+      : null;
+  return {
+    messageType: r.messageType,
+    contentText: str(r.contentText),
+    mediaUrl: str(r.mediaUrl),
+    filename: str(r.filename),
+    templateName: str(r.templateName),
+    templateLanguage: str(r.templateLanguage),
+    templateParams,
+    templateMessageParams: r.templateMessageParams ?? undefined,
+    interactivePayload: interactive,
+    replyToMessageId: str(r.replyToMessageId),
+  };
+}
+
+export { metaErrorCode } from '@/lib/whatsapp/meta-error-code';
 
 export interface SendMessageParams {
   conversationId: string;
@@ -100,6 +172,19 @@ export interface SendMessageParams {
    * unlabelled bubble.
    */
   senderId?: string | null;
+  /**
+   * Who is sending, for WhatsApp Form token bookkeeping
+   * (`whatsapp_flow_tokens.source`). Defaults to `inbox`; the public
+   * API passes `api`.
+   */
+  source?: FlowTokenSource;
+  /**
+   * When Meta rejects the send, save it as a `failed` message (with the
+   * reason and its `send_request`) so it stays in the thread and can be
+   * retried. The inbox sets this; the public API doesn't, since its
+   * callers get the error back and retry themselves.
+   */
+  persistFailure?: boolean;
 }
 
 export interface SendMessageResult {
@@ -211,10 +296,27 @@ export async function sendMessageToConversation(
     templateLanguage,
     templateParams,
     templateMessageParams,
-    interactivePayload,
     replyToMessageId,
     senderId,
+    source = 'inbox',
+    persistFailure = false,
   } = params;
+  let { interactivePayload } = params;
+
+  // Captured before anything below rewrites the payload (a WhatsApp
+  // Form gets a freshly minted flow_token), so a retry mints its own.
+  const sendRequest: StoredSendRequest = {
+    messageType,
+    contentText: contentText ?? null,
+    mediaUrl: mediaUrl ?? null,
+    filename: filename ?? null,
+    templateName: templateName ?? null,
+    templateLanguage: templateLanguage ?? null,
+    templateParams: templateParams ?? null,
+    templateMessageParams: templateMessageParams ?? null,
+    interactivePayload: params.interactivePayload ?? null,
+    replyToMessageId: replyToMessageId ?? null,
+  };
 
   if (!conversationId) {
     throw new SendMessageError(
@@ -283,7 +385,7 @@ export async function sendMessageToConversation(
 
   // Self-heal legacy CBC ciphertexts. Fire-and-forget; idempotent.
   if (isLegacyFormat(config.access_token)) {
-    void db
+    void supabaseAdmin()
       .from('whatsapp_config')
       .update({ access_token: encrypt(accessToken) })
       .eq('id', config.id)
@@ -349,16 +451,71 @@ export async function sendMessageToConversation(
     sendLanguage = resolved.language;
   }
 
+  // WhatsApp Form: mint the flow_token and resolve the opening screen
+  // before the send, so the persisted payload is exactly what Meta got.
+  let sentFlow: LocalFlowRef | null = null;
+  if (messageType === 'interactive' && interactivePayload?.kind === 'flow') {
+    try {
+      const prepared = await prepareFlowPayload(db, {
+        accountId,
+        payload: interactivePayload,
+        accessToken,
+      });
+      interactivePayload = prepared.payload;
+      sentFlow = prepared.localFlow;
+    } catch (err) {
+      if (err instanceof FlowSendError) {
+        throw new SendMessageError('bad_request', err.message, 400);
+      }
+      throw err;
+    }
+  }
+
+  // A template with a WhatsApp Form button: mint a token so the
+  // submission maps back to this contact + conversation.
+  const templateFlow =
+    messageType === 'template' ? templateFlowButton(templateRow) : null;
+  const templateFlowToken = templateFlow ? mintFlowToken() : undefined;
+  const templateSendParams =
+    templateFlowToken
+      ? {
+          ...((templateMessageParams as SendTimeParams | undefined) ?? {}),
+          flowToken: templateFlowToken,
+        }
+      : (templateMessageParams as SendTimeParams | undefined);
+
+  // The text we persist (computed before the send so a rejected send
+  // can be saved with the same body).
+  // Interactive messages persist the body as content_text (so the
+  // conversation-list preview reads sensibly) plus the full structured
+  // payload so the thread can re-render the buttons / rows.
+  //
+  // Templates persist the *substituted* body. The composer pre-renders
+  // and posts it as contentText; every other caller (the public API,
+  // most importantly) sends none, and storing null there left the
+  // Inbox rendering an empty bubble — issue #483.
+  const persistedText =
+    messageType === 'interactive'
+      ? interactivePayload!.body
+      : messageType === 'template'
+        ? templateContentText(
+            templateRow,
+            templateBodyParams(templateParams, templateMessageParams),
+            contentText
+          )
+        : (contentText ?? null);
+
   const attempt = async (phone: string): Promise<string> => {
     if (messageType === 'template') {
       const result = await sendTemplateMessage({
         phoneNumberId: config.phone_number_id,
         accessToken,
         to: phone,
+        accountId,
         templateName: templateName!,
         language: sendLanguage,
         template: templateRow ?? undefined,
-        messageParams: templateMessageParams ?? undefined,
+        messageParams: templateSendParams,
         params: templateParams || [],
         contextMessageId,
       });
@@ -369,6 +526,7 @@ export async function sendMessageToConversation(
         phoneNumberId: config.phone_number_id,
         accessToken,
         to: phone,
+        accountId,
         kind: messageType as MediaKind,
         link: mediaUrl!,
         caption: contentText || undefined,
@@ -379,6 +537,25 @@ export async function sendMessageToConversation(
     }
     if (messageType === 'interactive') {
       const p = interactivePayload!;
+      if (p.kind === 'flow') {
+        const result = await sendInteractiveFlow({
+          phoneNumberId: config.phone_number_id,
+          accessToken,
+          to: phone,
+          bodyText: p.body,
+          headerText: p.header || undefined,
+          footerText: p.footer || undefined,
+          flowId: p.flow_id,
+          flowCta: p.cta,
+          flowToken: p.flow_token!,
+          flowAction: p.flow_action,
+          screen: p.screen,
+          data: p.data,
+          mode: p.mode,
+          contextMessageId,
+        });
+        return result.messageId;
+      }
       if (p.kind === 'buttons') {
         const result = await sendInteractiveButtons({
           phoneNumberId: config.phone_number_id,
@@ -388,6 +565,18 @@ export async function sendMessageToConversation(
           headerText: p.header || undefined,
           footerText: p.footer || undefined,
           buttons: p.buttons,
+          contextMessageId,
+        });
+        return result.messageId;
+      }
+      if (p.kind === 'call') {
+        const result = await sendInteractiveCall({
+          phoneNumberId: config.phone_number_id,
+          accessToken,
+          to: phone,
+          bodyText: p.body,
+          displayText: p.display_text || undefined,
+          ttlMinutes: p.ttl_minutes,
           contextMessageId,
         });
         return result.messageId;
@@ -447,7 +636,72 @@ export async function sendMessageToConversation(
     const message =
       err instanceof Error ? err.message : 'Unknown Meta API error';
     console.error('[send-message] Meta send failed for all variants:', message);
-    throw new SendMessageError('meta_error', `Meta API error: ${message}`, 502);
+    const sendError = new SendMessageError(
+      'meta_error',
+      `Meta API error: ${message}`,
+      502
+    );
+    if (persistFailure) {
+      // Keep the message in the thread as failed, with Meta's reason, so
+      // it can be retried instead of vanishing with the optimistic bubble.
+      const { data: failedRow, error: failedErr } = await db
+        .from('messages')
+        .insert({
+          conversation_id: conversationId,
+          sender_type: 'agent',
+          sender_id: senderId ?? null,
+          content_type: messageType,
+          content_text: persistedText,
+          media_url: mediaUrl || null,
+          template_name: templateName || null,
+          interactive_payload:
+            messageType === 'interactive' ? sendRequest.interactivePayload : null,
+          status: 'failed',
+          error_code: metaErrorCode(message),
+          error_title: message.slice(0, 1000),
+          reply_to_message_id: replyToMessageId || null,
+          send_request: sendRequest,
+        })
+        .select('id')
+        .single();
+      if (failedErr || !failedRow) {
+        console.error(
+          '[send-message] could not save the failed message:',
+          failedErr?.message
+        );
+      } else {
+        sendError.failedMessageId = failedRow.id as string;
+      }
+    }
+    throw sendError;
+  }
+
+  if (templateFlow && templateFlowToken) {
+    const localFlow = await findLocalFlow(db, accountId, templateFlow.flow_id);
+    await recordFlowToken(supabaseAdmin(), {
+      token: templateFlowToken,
+      accountId,
+      flowId: localFlow?.id ?? null,
+      metaFlowId: templateFlow.flow_id,
+      contactId: contact.id,
+      conversationId,
+      source: source === 'api' ? 'api' : 'template',
+      waMessageId,
+    });
+  }
+
+  if (interactivePayload?.kind === 'flow' && interactivePayload.flow_token) {
+    // Service-role: token rows are server-only (no member INSERT grant).
+    await recordFlowToken(supabaseAdmin(), {
+      token: interactivePayload.flow_token,
+      accountId,
+      flowId: sentFlow?.id ?? null,
+      metaFlowId: interactivePayload.flow_id,
+      contactId: contact.id,
+      conversationId,
+      source,
+      waMessageId,
+    });
   }
 
   if (workingPhone !== sanitizedPhone) {
@@ -457,29 +711,9 @@ export async function sendMessageToConversation(
     await db
       .from('contacts')
       .update({ phone: workingPhone })
-      .eq('id', contact.id);
+      .eq('id', contact.id)
+      .eq('account_id', accountId);
   }
-
-  // Persist the sent message. Field names MUST match the messages
-  // schema (see 001_initial_schema.sql).
-  // Interactive messages persist the body as content_text (so the
-  // conversation-list preview reads sensibly) plus the full structured
-  // payload so the thread can re-render the buttons / rows.
-  //
-  // Templates persist the *substituted* body. The composer pre-renders
-  // and posts it as contentText; every other caller (the public API,
-  // most importantly) sends none, and storing null there left the
-  // Inbox rendering an empty bubble — issue #483.
-  const persistedText =
-    messageType === 'interactive'
-      ? interactivePayload!.body
-      : messageType === 'template'
-        ? templateContentText(
-            templateRow,
-            templateBodyParams(templateParams, templateMessageParams),
-            contentText
-          )
-        : (contentText ?? null);
 
   const { data: messageRecord, error: msgError } = await db
     .from('messages')
@@ -496,6 +730,7 @@ export async function sendMessageToConversation(
       message_id: waMessageId,
       status: 'sent',
       reply_to_message_id: replyToMessageId || null,
+      send_request: sendRequest,
     })
     .select()
     .single();
@@ -509,6 +744,8 @@ export async function sendMessageToConversation(
     );
   }
 
+  await applyPendingMessageStatuses(supabaseAdmin(), accountId, waMessageId);
+
   const lastMessageText =
     messageType === 'interactive'
       ? interactivePayloadPreviewText(interactivePayload!)
@@ -521,7 +758,8 @@ export async function sendMessageToConversation(
       last_message_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     })
-    .eq('id', conversationId);
+    .eq('id', conversationId)
+    .eq('account_id', accountId);
 
   // Pause any active Flow run for this contact — the agent stepping in
   // is the strongest "yield, human is here" signal. Best-effort.

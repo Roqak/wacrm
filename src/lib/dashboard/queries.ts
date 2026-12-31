@@ -66,11 +66,13 @@ export async function loadMetrics(db: DB): Promise<MetricsBundle> {
       .from('messages')
       .select('id', { count: 'exact', head: true })
       .eq('sender_type', 'agent')
+      .neq('status', 'failed')
       .gte('created_at', todayStart),
     db
       .from('messages')
       .select('id', { count: 'exact', head: true })
       .eq('sender_type', 'agent')
+      .neq('status', 'failed')
       .gte('created_at', yesterdayStart)
       .lt('created_at', todayStart),
   ])
@@ -180,6 +182,8 @@ export async function loadResponseTime(db: DB): Promise<ResponseTimeSummary> {
     .from('messages')
     .select('conversation_id, sender_type, created_at')
     .gte('created_at', fourteenDaysAgo)
+    // A failed send isn't a reply.
+    .neq('status', 'failed')
     .order('conversation_id', { ascending: true })
     .order('created_at', { ascending: true })
   if (error) throw error

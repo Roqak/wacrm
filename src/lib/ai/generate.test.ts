@@ -1,4 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+
+vi.mock('@/lib/webhooks/pinned-fetch', () => ({
+  pinnedFetch: (url: string, init: RequestInit) => globalThis.fetch(url, init),
+  isBlockedDestinationError: () => false,
+}))
 import { generateReply, parseGeneration } from './generate'
 import { AiError, type AiConfig } from './types'
 
@@ -11,6 +16,7 @@ function config(overrides: Partial<AiConfig> = {}): AiConfig {
     isActive: true,
     autoReplyEnabled: false,
     autoReplyMaxPerConversation: 3,
+    suggestionsEnabled: false,
     handoffAgentId: null,
     embeddingsApiKey: null,
     baseUrl: null,

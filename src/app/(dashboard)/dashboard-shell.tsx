@@ -9,6 +9,8 @@ import { AccountAccessAlert } from "@/components/layout/account-access-alert";
 import { PresenceHeartbeat } from "@/components/presence/presence-heartbeat";
 import { BrandTitle } from "@/components/layout/brand-title";
 import { MessageSound } from "@/components/notifications/message-sound";
+import { IncomingCall } from "@/components/calls/incoming-call";
+import { BrowserNotificationsListener } from "@/components/notifications/browser-notifications-listener";
 
 // Auth-gated dashboard shell. Extracted from the layout so the layout
 // itself can stay a server component and export metadata (noindex) —
@@ -53,6 +55,12 @@ function DashboardShellInner({ children }: { children: React.ReactNode }) {
       {/* Chimes on inbound messages from anywhere in the app. Renders
           nothing. */}
       <MessageSound />
+      {/* Rings for incoming WhatsApp calls and hosts the in-browser call
+          (WebRTC). In the shell so a call survives navigation. */}
+      <IncomingCall />
+      {/* Desktop alerts for new customer messages (opt-in via Settings →
+          Your profile). Headless — renders nothing. */}
+      <BrowserNotificationsListener />
       <Sidebar open={sidebarOpen} onClose={closeSidebar} />
       <div className="flex flex-1 flex-col overflow-hidden">
         <Header onOpenSidebar={() => setSidebarOpen(true)} />

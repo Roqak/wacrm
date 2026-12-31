@@ -11,6 +11,143 @@ and polish.
 
 ## [Unreleased]
 
+**Retry failed messages.** **Migration required:**
+`066_message_send_request.sql`. Apply it before deploying, because
+every inbox send now writes the new column.
+
+- A message Meta rejects is now saved in the thread as **Not sent**,
+  with Meta's reason. Before this it only lived in the browser and
+  disappeared on reload or when the next message arrived.
+- Sends that fail later (reported by Meta's status webhook) show the
+  reason too.
+- Failed messages you or a teammate sent from the inbox have a
+  **Retry** button. It re-sends exactly what was sent, template
+  variables included. The resent copy appears at the bottom of the
+  thread and the failed copy is removed.
+- If more than 24 hours have passed since the customer last wrote, the
+  note says to send a template instead.
+- Messages that failed before this update can't be retried. Send them
+  again from the composer.
+- Failed sends no longer count as replies in AI auto-reply context or
+  in the dashboard's sent and response-time stats.
+
+**Inbox improvements** (ported from upstream):
+
+- **Clickable links.** Web links (`https://…` or `www.…`) in message
+  text, captions and interactive replies open in a new tab.
+- **Browser notifications.** Turn them on in **Settings → Your profile**.
+  You get a desktop notification for each new customer message in your
+  active business, unless you are already looking at that conversation.
+  Clicking it opens the conversation.
+- **Start a conversation.** The inbox has a **New message** button.
+  Pick an existing contact: if you already have a conversation with them
+  it opens, otherwise you send an approved template to start one.
+- **AI typing indicator.** While the AI auto-reply is generating an
+  answer, the customer sees "typing…" and their message is marked read.
+  It is best-effort: if it fails, the reply still goes out.
+
+**"Ask customer to call" button.** The inbox composer's **+** menu has
+**Ask customer to call**. It sends the customer a WhatsApp message with
+a call button (label and expiry editable). When they tap it, they call
+your business number on WhatsApp and it rings in the dashboard like any
+incoming call. It is customer-initiated, so it works in countries where
+Meta does not allow businesses to call customers, such as Nigeria. It
+needs an open 24-hour conversation window and Calling enabled on the
+number. It is also available as `kind: "call"` on interactive messages
+in the public API, and in the interactive builder used by quick replies.
+
+**Private media storage.** Uploaded files (chat attachments, inbound
+media copies, template header samples, flow media, avatars) are no
+longer reachable by public link. The `avatars`, `flow-media` and
+`chat-media` buckets are private. Files are served through
+`/api/media/<bucket>/<path>`, which checks that the viewer belongs to
+the business that owns the file (or, for avatars, any business the
+person is a member of) and redirects to a 15-minute signed URL. Sends
+to Meta use a 24-hour signed URL created on the server. The branding
+logo is a typed URL, not a stored file, so it stays public.
+
+> **Migration required:** apply `065_private_storage_buckets.sql`
+> **after** deploying this version. It makes the buckets private and
+> rewrites stored public links to the `/api/media` form. Applied before
+> the deploy, images would break until the new code is live. API
+> clients reading `media_url` now receive the relative `/api/media/...`
+> link, which is fetched with the same API key (`messages:read`).
+
+**Choose the call ringtone.** Settings → Appearance → Sound now has an
+**Incoming call ringtone** picker: Classic (the previous sound), Phone,
+Marimba, Digital, Gentle, or Silent. Picking one plays it. The choice is
+saved per device, like the message sound, and applies to the next call
+without a reload.
+You can also **upload your own** ringtone (MP3, WAV, OGG or M4A, up to
+5 MB). The file stays in that browser (IndexedDB) and is never sent to
+the server. It loops while a call rings and is volume-levelled to match
+the built-in tones. If the file is removed or can't be played, ringing
+falls back to Classic.
+
+**Security fixes ported from upstream.** A batch of upstream security
+fixes, adapted to multi-business membership (`account_members`).
+Highlights:
+- Service-role writes, automations, flows, templates, tags and
+  broadcasts are scoped to the caller's or the webhook's account.
+- Each webhook delivery is bound to the business whose Meta app
+  signed it.
+- The Meta token is only sent to Meta media hosts.
+- User-supplied URLs are pinned to the address that was validated,
+  and replies from outside servers are size-capped.
+- Message rows are agent-insert-only.
+- Linked rows (conversation/deal → contact, tags, custom values,
+  replies) must stay in one account.
+- Automation step cycles are refused.
+- A demoted or removed admin's open invitations, webhooks and API keys
+  are stopped. Switching the active business doesn't trigger this.
+- Dependencies are bumped (`npm audit --omit=dev` is clean).
+
+> **Migration required:** apply, in order,
+> `054_storage_scoped_select.sql` through `064_former_admin_access.sql`.
+> - `063_same_account_row_links.sql` stops without changing anything if
+>   a conversation points at another account's contact. Its error hint
+>   gives the query to find them.
+> - `064` raises a WARNING listing still-working API keys whose maker
+>   is no longer an admin. Review them.
+>
+> **Behaviour change:** an OpenAI-compatible AI base URL that resolves to
+> a private or loopback address (e.g. a local Ollama) is now refused
+> unless the server sets `AI_ALLOW_PRIVATE_BASE_URL=true`.
+
+**WhatsApp call tracking.** Inbound and outbound WhatsApp voice/video
+calls are now logged to the CRM: the conversation timeline shows each
+terminated call as an entry ("Call (4:32)", "Missed call"), closed
+threads re-open after a missed customer call, and a `call.ended`
+outbound webhook fires when a call ends. Enable it by subscribing your Meta
+app's webhook to the **`calls`** field (the Cloud API's
+`messages` field alone carries no call events).
+
+> **Migration required:** apply `supabase/migrations/052_whatsapp_calls.sql`
+> (adds the `whatsapp_calls` table, widens the `messages.content_type`
+> and webhook-log event CHECKs with `'call'`, and gives authenticated
+> members read access). No backfill — calls made before the update were
+> never recorded and so cannot be reconstructed.
+
+**Answer WhatsApp calls in the browser.** With Calling enabled on the
+number, an incoming customer call now rings every agent's open
+dashboard (any page) with Answer / Decline. Answering connects the
+call over WebRTC from the agent's browser — microphone permission
+required — with mute and hang-up controls; the first agent to answer
+takes the call and everyone else stops ringing. The call still lands in
+the timeline as "Call (m:ss)" when it ends. Calls only ring while an
+agent has wacrm open; answered calls are billed per minute by Meta.
+
+> **Migration required:** apply
+> `supabase/migrations/053_whatsapp_call_answering.sql` (stores the
+> caller's SDP offer, adds `answered_by` / `answered_at`, and adds
+> `whatsapp_calls` to the realtime publication).
+
+Outbound calls: agents can click-to-dial a customer via the
+**Call on WhatsApp** button in the contact panel — it opens the agent's
+own WhatsApp against the contact (via `wa.me`) and writes a timeline
+entry. API-dialed outbound calling (call-permission management +
+per-minute Meta pricing) is out of scope.
+
 Per-member conversation visibility: an admin can now limit a teammate to
 the conversations assigned to them. Ollama joins OpenAI and Anthropic as
 an AI provider — including a server you run yourself, so conversations
@@ -22,6 +159,33 @@ and logo instead of this one's.
 > rewrites the `conversations` / `messages` / `message_reactions` RLS
 > policies to honour it). Existing members are unaffected until the
 > switch is turned off for them.
+>
+> **Migration required:** apply `supabase/migrations/044_ai_reply_suggestions.sql`
+> (adds `ai_configs.suggestions_enabled`, default off, and widens the
+> `ai_usage_log` mode CHECK). Nothing changes until an admin turns it on.
+>
+> **Migration required:** apply `supabase/migrations/045_multi_account_membership.sql`
+> (adds `account_members`, backfills it from existing profiles, and
+> rewrites `is_account_member` — the function every RLS policy in the
+> database depends on). Read the notes in that file before applying it
+> to production.
+>
+> **Migration required:** apply `supabase/migrations/046_create_business.sql`
+> (adds the `create_account` RPC the sidebar's "New business" entry
+> calls). Purely additive — touch no existing row, and nothing changes
+> unless somebody starts a business.
+>
+> **Migration required:** apply `supabase/migrations/047_webhook_event_log.sql`
+> (adds the `whatsapp_webhook_logs` table the new Webhook events panel
+> streams, puts it in the realtime publication, and adds the
+> `is_account_admin_any()` helper its no-account policy uses). Rows
+> are written only by the webhook route; nothing changes until Meta
+> next posts to your callback.
+>
+> **Migration required:** apply `supabase/migrations/048_webhook_app_secret.sql`
+> (adds `whatsapp_config.meta_app_secret`, nullable). Existing configs
+> are untouched; the column is only read when a number is delivered by
+> a different Meta App.
 >
 > **Migration required:** apply `supabase/migrations/041_ollama_provider.sql`
 > (widens the `provider` CHECK on `ai_configs` and `ai_usage_log`, adds
@@ -118,7 +282,122 @@ and logo instead of this one's.
   chime of a session waits for that; and the sound is generated rather
   than downloaded, so it works with the tab offline.
 
+- **One login, several businesses.** A person can now belong to more
+  than one account and switch between them from the sidebar. Each
+  business keeps its own WhatsApp number, contacts, pipelines, templates
+  and settings; agents shared across two businesses see one at a time,
+  never both at once.
+
+  Accepting an invitation used to move you: it reassigned your profile
+  to the inviter's account and deleted your own, which is why it refused
+  anyone whose account already held data. It now adds a membership and
+  switches you in, leaving your own business untouched — so that refusal
+  is gone with the data loss that caused it.
+
+  Being removed from a business no longer exiles you to a fresh account
+  unless it was your only one. Roles are per business: an admin of one
+  cannot change what you are in another.
+
+  Switching reloads the page. Everything in memory — cached lists, open
+  realtime channels — belongs to the business you are leaving, and the
+  database stops returning it the moment you switch, so a reload is the
+  honest way to get a clean slate.
+
+  Starting a business no longer requires an invitation: "New business"
+  at the bottom of the sidebar names a business, creates it with you as
+  its owner, and switches you into it. Existing businesses are untouched.
+
+- **Webhook events, live.** Settings → Webhook events streams what Meta
+  sends the webhook callback URL — inbound messages, delivery-status
+  updates, handshake attempts — plus everything the app dropped or
+  failed to process, with the raw payload a click away. Until now
+  those events were console lines a self-hoster could never read
+  (the empty-inbox failure in issue #301 was debugged print-statement
+  by print-statement). Admin-only; events older than 7 days are
+  pruned automatically.
+
+- **Numbers served by other Meta apps.** A business whose WhatsApp
+  number is delivered by a Meta App other than this deployment's can
+  now set that app's secret (Settings → WhatsApp → Meta App Secret).
+  The webhook verifies each POST against the deployment secret and
+  every account-supplied one, so such a business's inbound traffic is
+  accepted instead of bounced as an invalid signature. Secrets are
+  encrypted at rest and never sent back to the browser.
+
+- **Templates over the public API.** `templates:manage` joins the API
+  key scopes: list / create (submit to Meta for approval) / read, edit-
+  and-resubmit, and delete move to `/api/v1/templates` — the same
+  lifecycle the dashboard drives, so scripts and external systems can
+  maintain the catalog without the UI. Body shape matches the
+  dashboard's template form; Meta's review still applies and statuses
+  (PENDING / APPROVED / REJECTED / PAUSED) are returned verbatim.
+
+- **Machine-readable API contract.** `GET /api/v1/openapi.json` serves
+  the whole API as an OpenAPI 3.1 document — scopes, pagination, the
+  response envelope, and per-endpoint schemas included — generated
+  from the same constants the routes use, with a test that fails if a
+  route ships undocumented. Give an integrator a key and that URL
+  and they need nothing else.
+- **Suggested replies in the inbox.** When a customer message is
+  waiting, the composer offers a few replies to pick from. Click one and
+  it lands in the box for you to edit before sending — nothing goes out
+  on its own. Admins turn it on under Settings → AI Agents → Behaviour;
+  it is off by default.
+
+  The difference from the ✨ draft button is who started it. A draft
+  costs a provider call because an agent asked for one. Suggestions cost
+  one because a customer wrote in, so they are opt-in for the same
+  reason the auto-reply bot is, and they are logged under their own
+  usage mode rather than folded into drafting — otherwise automatic
+  spend hides inside the figure for spend somebody chose.
+
+  They are asked for once per waiting message, not once per visit, so
+  switching between conversations re-reads what was already generated.
+  They stay quiet when you have started typing, when you sent the last
+  message, and once the 24-hour window closes.
+
+- **WhatsApp Forms (Meta Flows).** Settings → WhatsApp Forms creates the
+  account's forms with or without AI, maps submitted fields onto the
+  contact, and any published form can be attached to a message by the
+  composer, the chatbot builder and the public API. When Meta refuses
+  to publish a form — its account-level integrity check, usually
+  business verification or display name still in review — the form is
+  kept as a draft with the refusal explained, instead of vanishing with
+  only Meta's raw error to show.
+
+  > **Migration required:** apply `supabase/migrations/050_whatsapp_flows.sql`
+  > (the `whatsapp_flows`, `whatsapp_flow_tokens` and
+  > `whatsapp_flow_responses` tables the feature reads and writes), then —
+  > only if the AI form builder is used — `051_ai_form_builder_usage.sql`
+  > (adds the usage rows it logs).
+
+- **Video and document template headers.** Template headers beyond
+  images used to require a manually-pasted Resumable Upload handle.
+  The auto-upload that image headers already had (fetch
+  `header_media_url`, SSRF-guarded; upload; store the handle) now
+  covers video (MP4/3GP, ≤ 25 MB) and document (PDF, Office, TXT,
+  ≤ 100 MB) headers too.
+
+- **Webhooks settings section.** Outgoing webhook endpoints (migration
+  028's `webhook_endpoints`) were manage-only through the public API —
+  you needed an API key just to register a sink. Settings gains a
+  Webhooks section (admin-gated writes; roster visible to any member)
+  driving new session-auth routes (`GET/POST /api/webhook-endpoints`,
+  `PATCH/DELETE /api/webhook-endpoints/{id}`) over the same
+  validation, serialization and one-time secret reveal the
+  `webhooks:manage` API scope uses. The signing secret is shown once
+  at creation, like API keys; endpoint URLs must be https://.
+
 ### Fixed
+
+- **Image-header templates no longer hard-require `META_APP_ID`.**
+  The Resumable-Upload session that uploads a template's header sample
+  is keyed on the app that owns the account's access token, and one
+  deployment-wide variable can't match every token in a multi-business
+  setup (tokens from different Meta apps — the same split webhook
+  signature verification already handles). wacrm now reads the app id
+  from the token itself (`GET /app`); `META_APP_ID` is only the
+  fallback for when Graph can't answer.
 
 - **Reply quotes credited the wrong person.** Quoting any outbound
   message showed a bare "(me)" regardless of who had actually sent it,
